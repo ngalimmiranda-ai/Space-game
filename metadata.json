@@ -1,0 +1,6 @@
+{
+  "name": "Aetheris: Space Explorer",
+  "description": "An open-world 3D space survival and exploration game with controllable spaceship flight, walkable interior, zero-G spacewalks, grappling hook physics, planetary landings, mining, and crafting.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
