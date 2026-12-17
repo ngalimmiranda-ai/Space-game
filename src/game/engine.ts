@@ -7,19 +7,28 @@ import {
   createStarterEquipment,
   createStarterShipStorage,
   createStarterSuitInventory,
+  FISH_SELL_PRICE,
+  FISH_SPECIES,
   getRecipeCost,
+  MATERIAL_SELL_PRICES,
   MATERIALS,
   MATERIAL_ORDER,
+  SHOP_ITEMS,
+  TUTORIAL_STEPS,
 } from './constants';
 import {
   buildAstronautModel,
   buildHeldToolViewmodel,
+  buildPlanetAnimal,
   buildPlanetMesh,
   buildPlanetSurface,
   buildSpaceshipExterior,
   buildSpaceshipInterior,
   buildSpaceStation,
+  ForageBushRef,
   MineableNode,
+  PlanetAnimalRef,
+  PlanetFishRef,
   PlanetMeshRefs,
   PlanetSurfaceRefs,
   SpaceshipExteriorRefs,
@@ -28,6 +37,7 @@ import {
 } from './models';
 import { createRadialGlowTexture } from './textures';
 import {
+  AutopilotMode,
   CameraMode,
   ContextPrompt,
   CraftableId,
@@ -38,6 +48,7 @@ import {
   PlanetData,
   PlayerMode,
   ProjectedMarker,
+  ShopItem,
   StationData,
   ToastNotice,
   ToolId,
@@ -56,6 +67,9 @@ const _v3 = new THREE.Vector3();
 const _v4 = new THREE.Vector3();
 const _q1 = new THREE.Quaternion();
 const _euler = new THREE.Euler(0, 0, 0, 'YXZ');
+const _mat4 = new THREE.Matrix4();
+const _worldUp = new THREE.Vector3(0, 1, 0);
+const _altUp = new THREE.Vector3(0, 0, 1);
 
 interface SpaceAsteroid {
   id: string;
@@ -86,6 +100,18 @@ interface ActiveSectorChunk {
   pickups: FloatingPickup[];
 }
 
+interface SpaceMeteor {
+  group: THREE.Group;
+  rockMesh: THREE.Mesh;
+  trailMesh: THREE.Mesh;
+  velocity: THREE.Vector3;
+  radius: number;
+  hp: number;
+  maxHp: number;
+  reward: MaterialId;
+  rotSpeed: THREE.Vector3;
+}
+
 const SAVE_KEY = 'aetheris_space_explorer_save_v2';
 
 interface SavedProgress {
@@ -95,6 +121,13 @@ interface SavedProgress {
   equipment: EquipmentState;
   discoveredPlanets: PlanetData[];
   shipHull: number;
+  hunger?: number;
+  food?: number;
+  tamedWolvesCount?: number;
+  tutorialStep?: number;
+  tutorialDismissed?: boolean;
+  credits?: number;
+  fishCount?: number;
 }
 
 export class SpaceExplorerEngine {
@@ -125,7 +158,10 @@ export class SpaceExplorerEngine {
 
   // Beam & Grapple visual lines
   private laserLine!: THREE.Line;
+  private shipLaserLineR!: THREE.Line;
   private grappleLine!: THREE.Line;
+  private fishingLine!: THREE.Line;
+  private fishingBobber!: THREE.Group;
   private scannerRing!: THREE.Mesh;
 
   // Infinite Starfield & Sector Streaming
@@ -197,11 +233,23 @@ export class SpaceExplorerEngine {
   private jetpackFuel = 100;
   private suitHealth = 100;
   private maxSuitHealth = 100;
+  private hunger = 100;
+  private maxHunger = 100;
+  private food = 4;
+  private tamedWolvesCount = 0;
+  private interiorWolves: PlanetAnimalRef[] = [];
+  private starvationNotified = false;
+
+  // Space Meteors
+  private meteors: SpaceMeteor[] = [];
+  private meteorImpactCooldown = 0;
 
   // Grapple state
   private grappleActive = false;
   private grapplePoint = new THREE.Vector3();
   private grappleLength = 0;
+  private grappleAttachedToShip = false;
+  private grappleLocalOffset = new THREE.Vector3();
 
   // Mining / Firing state
   private isPrimaryDown = false;
@@ -216,10 +264,26 @@ export class SpaceExplorerEngine {
   private suitInventory: MaterialCounts = createStarterSuitInventory();
   private shipStorage: MaterialCounts = createStarterShipStorage();
   private equipment: EquipmentState = createStarterEquipment();
+  private credits = 150;
+  private fishCount = 0;
+  private fishingState: 'idle' | 'waiting' | 'biting' = 'idle';
+  private fishingBiteTimer = 0;
+  private fishingWindowTimer = 0;
+  private targetFish: PlanetFishRef | null = null;
   private landedPlanet: PlanetData | null = null;
   private nearPlanet: PlanetData | null = null;
   private nearStation: StationData | null = null;
   private hazardWarning: string | null = null;
+
+  // Autopilot state
+  public readonly LUNA_PROXIMITY_RANGE = 35;
+  private autopilotActive = false;
+  private autopilotMode: AutopilotMode = 'off';
+  private autopilotTargetName: string | null = null;
+  private autopilotTargetPos = new THREE.Vector3();
+  private autopilotStopDist = 54;
+  private autopilotTargetKind: 'planet' | 'station' | 'home' = 'planet';
+  private onLunaToggleRequested?: () => void;
 
   // Input tracking
   private keys: Record<string, boolean> = {};
@@ -235,6 +299,11 @@ export class SpaceExplorerEngine {
   private simTime = 0;
   private fuelEmptyNotified = false;
 
+  // Interactive skippable tutorial
+  private tutorialStep = 0;
+  private tutorialDismissed = false;
+  private tutorialFlightTimer = 0;
+
   // Loop management
   private clock = new THREE.Clock();
   private frameId = 0;
@@ -248,6 +317,8 @@ export class SpaceExplorerEngine {
     this.initRendererAndScene();
     this.initSharedPools();
     this.buildInfiniteBackdrop();
+    this.initMeteorPool();
+    this.applyShipSizeUpgrades();
     this.syncActiveSectors(true);
     this.bindEvents();
     this.updateVisibilityForMode();
@@ -264,13 +335,35 @@ export class SpaceExplorerEngine {
       if (parsed.suitInventory) this.suitInventory = { ...createStarterSuitInventory(), ...parsed.suitInventory };
       if (parsed.shipStorage) this.shipStorage = { ...createStarterShipStorage(), ...parsed.shipStorage };
       if (parsed.equipment) this.equipment = { ...createStarterEquipment(), ...parsed.equipment };
+      this.maxShipHull = this.getMaxShipHull();
       if (Array.isArray(parsed.discoveredPlanets)) {
         for (const p of parsed.discoveredPlanets) {
           this.discoveredPlanetMap.set(p.id, { ...p, discovered: true });
         }
       }
       if (typeof parsed.shipHull === 'number') {
-        this.shipHull = THREE.MathUtils.clamp(parsed.shipHull, 20, this.maxShipHull);
+        this.shipHull = THREE.MathUtils.clamp(parsed.shipHull, 15, this.maxShipHull);
+      }
+      if (typeof parsed.hunger === 'number') {
+        this.hunger = THREE.MathUtils.clamp(parsed.hunger, 10, this.maxHunger);
+      }
+      if (typeof parsed.food === 'number') {
+        this.food = Math.max(0, Math.round(parsed.food));
+      }
+      if (typeof parsed.tamedWolvesCount === 'number') {
+        this.tamedWolvesCount = Math.max(0, Math.round(parsed.tamedWolvesCount));
+      }
+      if (typeof parsed.tutorialStep === 'number') {
+        this.tutorialStep = THREE.MathUtils.clamp(Math.round(parsed.tutorialStep), 0, TUTORIAL_STEPS.length - 1);
+      }
+      if (typeof parsed.tutorialDismissed === 'boolean') {
+        this.tutorialDismissed = parsed.tutorialDismissed;
+      }
+      if (typeof parsed.credits === 'number') {
+        this.credits = Math.max(0, Math.round(parsed.credits));
+      }
+      if (typeof parsed.fishCount === 'number') {
+        this.fishCount = Math.max(0, Math.round(parsed.fishCount));
       }
     } catch {
       // Ignore corrupt save
@@ -286,6 +379,13 @@ export class SpaceExplorerEngine {
         equipment: this.equipment,
         discoveredPlanets: Array.from(this.discoveredPlanetMap.values()),
         shipHull: this.shipHull,
+        hunger: this.hunger,
+        food: this.food,
+        tamedWolvesCount: this.tamedWolvesCount,
+        tutorialStep: this.tutorialStep,
+        tutorialDismissed: this.tutorialDismissed,
+        credits: this.credits,
+        fishCount: this.fishCount,
       };
       localStorage.setItem(SAVE_KEY, JSON.stringify(payload));
     } catch {
@@ -386,6 +486,15 @@ export class SpaceExplorerEngine {
     this.laserLine.visible = false;
     this.scene.add(this.laserLine);
 
+    const lineGeo1R = new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3()]);
+    this.shipLaserLineR = new THREE.Line(
+      lineGeo1R,
+      new THREE.LineBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.9 })
+    );
+    this.shipLaserLineR.frustumCulled = false;
+    this.shipLaserLineR.visible = false;
+    this.scene.add(this.shipLaserLineR);
+
     const lineGeo2 = new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3()]);
     this.grappleLine = new THREE.Line(
       lineGeo2,
@@ -394,6 +503,33 @@ export class SpaceExplorerEngine {
     this.grappleLine.frustumCulled = false;
     this.grappleLine.visible = false;
     this.scene.add(this.grappleLine);
+
+    const lineGeoFish = new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3()]);
+    this.fishingLine = new THREE.Line(
+      lineGeoFish,
+      new THREE.LineBasicMaterial({ color: 0xe0f2fe, transparent: true, opacity: 0.85 })
+    );
+    this.fishingLine.frustumCulled = false;
+    this.fishingLine.visible = false;
+    this.scene.add(this.fishingLine);
+
+    this.fishingBobber = new THREE.Group();
+    const bobTop = new THREE.Mesh(
+      new THREE.SphereGeometry(0.18, 12, 10, 0, Math.PI * 2, 0, Math.PI * 0.55),
+      new THREE.MeshBasicMaterial({ color: 0xef4444 })
+    );
+    const bobBottom = new THREE.Mesh(
+      new THREE.SphereGeometry(0.18, 12, 10, 0, Math.PI * 2, Math.PI * 0.45, Math.PI * 0.55),
+      new THREE.MeshBasicMaterial({ color: 0xf8fafc })
+    );
+    const bobRing = new THREE.Mesh(
+      new THREE.TorusGeometry(0.24, 0.03, 8, 20),
+      new THREE.MeshBasicMaterial({ color: 0x22d3ee })
+    );
+    bobRing.rotation.x = Math.PI / 2;
+    this.fishingBobber.add(bobTop, bobBottom, bobRing);
+    this.fishingBobber.visible = false;
+    this.scene.add(this.fishingBobber);
 
     // Scanner expanding ring
     this.scannerRing = new THREE.Mesh(
@@ -556,7 +692,8 @@ export class SpaceExplorerEngine {
   }
 
   private syncActiveSectors(force = false) {
-    const [sx, sy, sz] = getSectorCoords(this.shipPos.x, this.shipPos.y, this.shipPos.z);
+    const streamAnchor = this.mode === 'eva' ? this.evaPos : this.shipPos;
+    const [sx, sy, sz] = getSectorCoords(streamAnchor.x, streamAnchor.y, streamAnchor.z);
     this.currentSector = [sx, sy, sz];
     const centerKey = getSectorKey(sx, sy, sz);
     if (!force && centerKey === this.lastStreamedSectorKey) return;
@@ -708,6 +845,7 @@ export class SpaceExplorerEngine {
   private handleMouseDown = (e: MouseEvent) => {
     if (!this.started || this.paused || this.activeModal !== 'none') return;
     if (e.target !== this.renderer.domElement) return;
+    soundEngine.startBackgroundMusic();
 
     if (!this.pointerLocked && this.renderer.domElement.requestPointerLock) {
       try {
@@ -731,6 +869,7 @@ export class SpaceExplorerEngine {
       this.isDraggingMouse = false;
       this.isPrimaryDown = false;
       this.laserLine.visible = false;
+      this.shipLaserLineR.visible = false;
     } else if (e.button === 2) {
       this.isSecondaryDown = false;
     }
@@ -766,6 +905,8 @@ export class SpaceExplorerEngine {
       } else if (e.code === 'KeyC' && this.activeModal === 'crafting') {
         this.setActiveModal('none');
       } else if (e.code === 'KeyM' && this.activeModal === 'starmap') {
+        this.setActiveModal('none');
+      } else if (e.code === 'KeyO' && this.activeModal === 'shop') {
         this.setActiveModal('none');
       }
       return;
@@ -827,8 +968,17 @@ export class SpaceExplorerEngine {
           this.setActiveModal('crafting');
         }
         break;
+      case 'KeyO':
+        this.setActiveModal('shop');
+        break;
       case 'KeyM':
         this.setActiveModal('starmap');
+        break;
+      case 'KeyK':
+        this.onLunaToggleRequested?.();
+        break;
+      case 'KeyH':
+        this.eatFood();
         break;
       case 'Digit1':
         this.setActiveTool('hand_beam');
@@ -848,6 +998,9 @@ export class SpaceExplorerEngine {
           this.triggerScannerPulse();
         }
         break;
+      case 'Digit6':
+        if (this.equipment.fishing_rod > 0) this.setActiveTool('fishing_rod');
+        break;
     }
   };
 
@@ -862,6 +1015,7 @@ export class SpaceExplorerEngine {
     this.paused = false;
     this.activeModal = 'none';
     soundEngine.playTone(300, 520, 0.2, 'sine', 0.06);
+    soundEngine.startBackgroundMusic();
     if (this.renderer.domElement.requestPointerLock) {
       try {
         this.renderer.domElement.requestPointerLock();
@@ -874,12 +1028,19 @@ export class SpaceExplorerEngine {
 
   public setActiveModal(modal: GameHudState['activeModal']) {
     this.activeModal = modal;
-    if (modal !== 'none' && document.pointerLockElement) {
-      document.exitPointerLock();
+    if (modal === 'crafting') {
+      this.advanceTutorialStep(2);
+    }
+    if (modal !== 'none') {
+      this.resetFishing();
+      if (document.pointerLockElement) {
+        document.exitPointerLock();
+      }
     }
     this.isPrimaryDown = false;
     this.isSecondaryDown = false;
     this.laserLine.visible = false;
+    this.shipLaserLineR.visible = false;
     this.emitHud();
   }
 
@@ -894,6 +1055,10 @@ export class SpaceExplorerEngine {
     if (tool === 'grappling_hook' && this.equipment.grappling_hook === 0) return;
     if (tool === 'repair_tool' && this.equipment.repair_tool === 0) return;
     if (tool === 'scanner' && this.equipment.scanner === 0) return;
+    if (tool === 'fishing_rod' && this.equipment.fishing_rod === 0) return;
+    if (tool !== 'fishing_rod') {
+      this.resetFishing();
+    }
     this.activeTool = tool;
 
     const toolColors: Record<ToolId, number> = {
@@ -902,8 +1067,10 @@ export class SpaceExplorerEngine {
       grappling_hook: 0xf59e0b,
       repair_tool: 0x22c55e,
       scanner: 0xa855f7,
+      fishing_rod: 0x06b6d4,
     };
     (this.heldTool.accentMesh.material as THREE.MeshBasicMaterial).color.setHex(toolColors[tool]);
+    this.heldTool.rodMesh.visible = tool === 'fishing_rod';
     this.emitHud();
   }
 
@@ -913,6 +1080,7 @@ export class SpaceExplorerEngine {
     if (this.equipment.grappling_hook > 0) list.push('grappling_hook');
     if (this.equipment.repair_tool > 0) list.push('repair_tool');
     if (this.equipment.scanner > 0) list.push('scanner');
+    if (this.equipment.fishing_rod > 0) list.push('fishing_rod');
     return list;
   }
 
@@ -924,6 +1092,156 @@ export class SpaceExplorerEngine {
     return 100 + this.equipment.jetpack * 80;
   }
 
+  public getShipScaleFactor(): number {
+    return 1 + this.equipment.ship_size * 0.28;
+  }
+
+  public getInteriorScale(): { x: number; y: number; z: number } {
+    const t = this.equipment.ship_size;
+    return {
+      x: 1 + t * 0.25,
+      y: 1 + t * 0.08,
+      z: 1 + t * 0.28,
+    };
+  }
+
+  public getMaxShipHull(): number {
+    return 100 + this.equipment.ship_size * 60;
+  }
+
+  public getMaxInteriorWolves(): number {
+    const t = this.equipment.ship_size;
+    if (t <= 0) return 0;
+    if (t === 1) return 3;
+    if (t === 2) return 6;
+    return 10;
+  }
+
+  private syncInteriorWolves() {
+    if (!this.shipInterior) return;
+
+    for (const w of this.interiorWolves) {
+      this.shipInterior.group.remove(w.group);
+      w.group.traverse((obj) => {
+        if ((obj as THREE.Mesh).isMesh) {
+          const m = obj as THREE.Mesh;
+          m.geometry?.dispose();
+          if (Array.isArray(m.material)) m.material.forEach((mat) => mat.dispose());
+          else m.material?.dispose();
+        }
+      });
+    }
+    this.interiorWolves = [];
+
+    const capacity = this.getMaxInteriorWolves();
+    const count = Math.min(this.tamedWolvesCount, capacity);
+    if (count <= 0) return;
+
+    const intS = this.getInteriorScale();
+    const slots: Array<{ x: number; z: number; yaw: number }> = [
+      { x: 1.05, z: -2.45, yaw: -0.45 },
+      { x: -0.9, z: 1.35, yaw: 0.65 },
+      { x: 1.05, z: 2.35, yaw: -2.3 },
+      { x: -0.85, z: -1.75, yaw: 0.45 },
+      { x: 0.95, z: 3.8, yaw: -2.7 },
+      { x: -0.95, z: 3.75, yaw: 2.5 },
+      { x: 0.15, z: 0.9, yaw: Math.PI },
+      { x: -0.25, z: 2.9, yaw: 0.3 },
+      { x: 0.45, z: -1.1, yaw: -0.8 },
+      { x: -0.45, z: 4.1, yaw: 2.9 },
+    ];
+
+    for (let i = 0; i < count; i++) {
+      const slot = slots[i % slots.length];
+      const wolf = buildPlanetAnimal(
+        `interior_wolf_${i}`,
+        'wolf',
+        'forest',
+        new THREE.Vector3(slot.x, -1.0, slot.z),
+        (i + 1) * 0.31,
+        true
+      );
+      wolf.group.scale.set(0.82 / intS.x, 0.82 / intS.y, 0.82 / intS.z);
+      wolf.group.rotation.y = slot.yaw;
+      this.shipInterior.group.add(wolf.group);
+      this.interiorWolves.push(wolf);
+    }
+  }
+
+  private applyShipSizeUpgrades() {
+    this.maxShipHull = this.getMaxShipHull();
+    if (this.shipExterior) {
+      this.shipExterior.group.scale.setScalar(this.getShipScaleFactor());
+      this.shipExterior.upgradePods.forEach((pod, idx) => {
+        pod.visible = this.equipment.ship_size >= idx + 1;
+      });
+    }
+    if (this.shipInterior) {
+      const s = this.getInteriorScale();
+      this.shipInterior.group.scale.set(s.x, s.y, s.z);
+      this.syncInteriorWolves();
+    }
+  }
+
+  public nextTutorialStep() {
+    if (this.tutorialDismissed) return;
+    if (this.tutorialStep >= TUTORIAL_STEPS.length - 1) {
+      this.tutorialDismissed = true;
+      this.showToast('Tutorial Complete', 'Safe travels across the infinite universe, Explorer!', 'success');
+    } else {
+      this.tutorialStep += 1;
+    }
+    this.saveProgress();
+    this.emitHud();
+  }
+
+  public skipTutorial() {
+    this.tutorialDismissed = true;
+    this.saveProgress();
+    this.emitHud();
+  }
+
+  public restartTutorial() {
+    this.tutorialDismissed = false;
+    this.tutorialStep = 0;
+    this.tutorialFlightTimer = 0;
+    this.saveProgress();
+    this.emitHud();
+  }
+
+  private advanceTutorialStep(expectedStep: number) {
+    if (this.tutorialDismissed || this.tutorialStep !== expectedStep) return;
+    if (this.tutorialStep >= TUTORIAL_STEPS.length - 1) {
+      this.tutorialDismissed = true;
+      soundEngine.playDiscovery();
+      this.showToast('Tutorial Complete!', 'You are ready to conquer deep space.', 'success');
+    } else {
+      this.tutorialStep += 1;
+      soundEngine.playTone(420, 620, 0.14, 'sine', 0.04);
+    }
+    this.saveProgress();
+  }
+
+  public eatFood(): { ok: boolean; message: string } {
+    if (this.food <= 0) {
+      this.showToast('No Food Rations', 'Harvest Starberry Bushes [E] or hunt wildlife on planets.', 'warning');
+      return { ok: false, message: 'No food rations available.' };
+    }
+    this.food -= 1;
+    this.hunger = Math.min(this.maxHunger, this.hunger + 35);
+    this.suitHealth = Math.min(this.maxSuitHealth, this.suitHealth + 10);
+    this.starvationNotified = false;
+    this.advanceTutorialStep(3);
+    soundEngine.playPickup(false);
+    this.showToast('Ate Food Ration', `+35 Hunger · ${this.food} Food remaining.`, 'success');
+    this.saveProgress();
+    this.emitHud();
+    return {
+      ok: true,
+      message: `Ate 1 food ration. Hunger is now ${Math.round(this.hunger)}%, ${this.food} food left.`,
+    };
+  }
+
   public refillSuit() {
     if (this.mode !== 'interior') {
       this.showToast('Board Spaceship First', 'Enter your spaceship cabin and click Refill Suit.', 'warning');
@@ -933,6 +1251,7 @@ export class SpaceExplorerEngine {
     this.jetpackFuel = this.getMaxJetpackFuel();
     this.suitHealth = this.maxSuitHealth;
     this.fuelEmptyNotified = false;
+    this.advanceTutorialStep(3);
     soundEngine.playPickup(false);
     this.showToast('Suit Refilled', 'Oxygen, Jetpack Fuel & Integrity replenished to 100%.', 'success');
     this.emitHud();
@@ -979,12 +1298,24 @@ export class SpaceExplorerEngine {
       this.jetpackFuel = this.getMaxJetpackFuel();
       this.fuelEmptyNotified = false;
     }
+    if (id === 'ship_size') {
+      this.applyShipSizeUpgrades();
+      this.shipHull = Math.min(this.maxShipHull, this.shipHull + 60);
+    }
     if (recipe.equippableTool) {
       this.setActiveTool(recipe.equippableTool);
     }
 
     soundEngine.playCraft();
-    this.showToast(`Crafted ${recipe.name}`, `Tier ${nextTier} active and ready.`, 'success');
+    if (id === 'ship_size' && this.tamedWolvesCount > 0) {
+      this.showToast(
+        `Crafted ${recipe.name} — Pet Wolves Aboard!`,
+        `Your expanded cabin now houses your pet ${this.tamedWolvesCount === 1 ? 'wolf' : 'wolves'} inside.`,
+        'success'
+      );
+    } else {
+      this.showToast(`Crafted ${recipe.name}`, `Tier ${nextTier} active and ready.`, 'success');
+    }
     this.saveProgress();
     this.emitHud();
     return true;
@@ -1092,11 +1423,23 @@ export class SpaceExplorerEngine {
     this.suitInventory = createStarterSuitInventory();
     this.shipStorage = createStarterShipStorage();
     this.equipment = createStarterEquipment();
+    this.applyShipSizeUpgrades();
     this.shipHull = this.maxShipHull;
     this.oxygen = 100;
     this.jetpackFuel = 100;
+    this.hunger = 100;
+    this.food = 4;
+    this.credits = 150;
+    this.fishCount = 0;
+    this.resetFishing();
+    this.tamedWolvesCount = 0;
+    this.syncInteriorWolves();
+    this.starvationNotified = false;
     this.suitHealth = 100;
     this.fuelEmptyNotified = false;
+    this.autopilotActive = false;
+    this.autopilotMode = 'off';
+    this.autopilotTargetName = null;
     this.landedPlanet = null;
     this.mode = 'pilot';
     this.shipPos.set(0, 8, 28);
@@ -1125,14 +1468,23 @@ export class SpaceExplorerEngine {
 
   private enterInteriorFromPilot() {
     this.mode = 'interior';
-    this.shipVel.multiplyScalar(0.15);
-    this.shipAngVel.set(0, 0, 0);
+    this.advanceTutorialStep(2);
+    if (!this.autopilotActive) {
+      this.shipVel.multiplyScalar(0.15);
+      this.shipAngVel.set(0, 0, 0);
+    }
     this.interiorPos.set(0, 0.65, -2.2);
     this.interiorYaw = 0;
     this.interiorPitch = 0;
     this.updateVisibilityForMode();
     soundEngine.playTone(260, 340, 0.12, 'sine', 0.05);
-    this.showToast('Cabin Mode', 'Click Refill Suit at the O2 station to replenish O2 & Jetpack Fuel.', 'info');
+    this.showToast(
+      'Cabin Mode',
+      this.autopilotActive
+        ? `Autopilot flying to ${this.autopilotTargetName}. Walk freely inside.`
+        : 'Click Refill Suit at the O2 station to replenish O2 & Jetpack Fuel.',
+      'info'
+    );
     this.emitHud();
   }
 
@@ -1143,8 +1495,463 @@ export class SpaceExplorerEngine {
     this.emitHud();
   }
 
+  public setOnLunaToggle(cb: () => void) {
+    this.onLunaToggleRequested = cb;
+  }
+
+  public isLunaInRange(): boolean {
+    if (this.mode === 'pilot' || this.mode === 'interior') return true;
+    if (this.equipment.luna_relay >= 1) return true;
+    return this.evaPos.distanceTo(this.shipPos) <= this.LUNA_PROXIMITY_RANGE;
+  }
+
+  public notifyLunaOutOfRange() {
+    this.showToast(
+      'Luna Out of Range',
+      `Move within ${this.LUNA_PROXIMITY_RANGE}m of your ship or craft the Luna Comms Relay.`,
+      'warning'
+    );
+    this.emitHud();
+  }
+
+  public disengageAutopilot(notify = true) {
+    if (!this.autopilotActive) return;
+    this.autopilotActive = false;
+    this.autopilotMode = 'off';
+    this.autopilotTargetName = null;
+    if (notify) {
+      this.showToast('Autopilot Disengaged', 'Manual flight control restored.', 'info');
+    }
+    this.emitHud();
+  }
+
+  public brakeShip() {
+    this.autopilotActive = false;
+    this.autopilotMode = 'off';
+    this.autopilotTargetName = null;
+    this.shipVel.set(0, 0, 0);
+    this.shipAngVel.set(0, 0, 0);
+    soundEngine.playTone(240, 140, 0.16, 'triangle', 0.05);
+    this.showToast('Inertial Brakes Engaged', 'Spaceship brought to a full stop.', 'info');
+    this.emitHud();
+  }
+
+  public setAutopilot(
+    enabled: boolean,
+    destination?: string,
+    mode?: 'space_drift' | 'planet'
+  ): {
+    ok: boolean;
+    autopilotActive: boolean;
+    autopilotMode: AutopilotMode;
+    targetName: string | null;
+    distanceMeters: number;
+    message: string;
+  } {
+    if (!enabled) {
+      this.disengageAutopilot(true);
+      return {
+        ok: true,
+        autopilotActive: false,
+        autopilotMode: 'off',
+        targetName: null,
+        distanceMeters: 0,
+        message: 'Autopilot disengaged. Manual flight control active.',
+      };
+    }
+
+    if (this.landedPlanet || this.mode === 'planet') {
+      return {
+        ok: false,
+        autopilotActive: false,
+        autopilotMode: this.autopilotMode,
+        targetName: null,
+        distanceMeters: 0,
+        message: `Ship is currently landed on ${this.landedPlanet?.name ?? 'a planet'}. Launch to orbit before engaging autopilot.`,
+      };
+    }
+
+    const query = (destination || '').trim().toLowerCase();
+    const wantSpaceDrift =
+      mode === 'space_drift' ||
+      query === 'space_drift' ||
+      query === 'space' ||
+      query === 'drift' ||
+      query === 'deep_space';
+
+    if (wantSpaceDrift) {
+      this.autopilotActive = true;
+      this.autopilotMode = 'space_drift';
+      this.autopilotTargetName = 'Deep Space Drift';
+      this.autopilotStopDist = 0;
+      soundEngine.playTone(320, 480, 0.18, 'sine', 0.05);
+      this.showToast(
+        'Autopilot: Space Drift',
+        'Cruising endlessly through deep space. Walk inside or steer manually anytime.',
+        'info'
+      );
+      this.emitHud();
+      return {
+        ok: true,
+        autopilotActive: true,
+        autopilotMode: 'space_drift',
+        targetName: 'Deep Space Drift',
+        distanceMeters: 0,
+        message: 'Space drift autopilot engaged. The ship is now drifting steadily forward through open space.',
+      };
+    }
+
+    if (query === 'home' || query === 'home_sector' || query === 'origin' || query === '0,0,0') {
+      this.autopilotTargetPos.set(0, 12, 40);
+      this.autopilotTargetName = 'Home Sector (0,0,0)';
+      this.autopilotStopDist = 24;
+      this.autopilotTargetKind = 'home';
+    } else if (query === 'nearest_station' || query === 'station' || query === 'space station') {
+      let bestStation: StationData | null = null;
+      let bestDist = Infinity;
+      for (const s of this.stations) {
+        const d = this.shipPos.distanceTo(_v1.set(...s.position));
+        if (d < bestDist) {
+          bestDist = d;
+          bestStation = s;
+        }
+      }
+      if (!bestStation) {
+        return {
+          ok: false,
+          autopilotActive: false,
+          autopilotMode: 'off',
+          targetName: null,
+          distanceMeters: 0,
+          message: 'No space stations detected in nearby sectors.',
+        };
+      }
+      this.autopilotTargetPos.set(...bestStation.position);
+      this.autopilotTargetName = bestStation.name;
+      this.autopilotStopDist = 38;
+      this.autopilotTargetKind = 'station';
+    } else if (
+      query &&
+      query !== 'nearest_planet' &&
+      query !== 'planet' &&
+      query !== 'closest_planet' &&
+      query !== 'undiscovered_planet' &&
+      query !== 'new_planet'
+    ) {
+      const candidates = [...this.planets, ...Array.from(this.discoveredPlanetMap.values())];
+      const matchedPlanet =
+        candidates.find((p) => p.name.toLowerCase() === query) ||
+        candidates.find((p) => p.name.toLowerCase().includes(query));
+
+      if (matchedPlanet) {
+        this.autopilotTargetPos.set(...matchedPlanet.position);
+        this.autopilotTargetName = matchedPlanet.name;
+        this.autopilotStopDist = matchedPlanet.radius + 54;
+        this.autopilotTargetKind = 'planet';
+      } else {
+        const matchedStation =
+          this.stations.find((s) => s.name.toLowerCase() === query) ||
+          this.stations.find((s) => s.name.toLowerCase().includes(query));
+        if (matchedStation) {
+          this.autopilotTargetPos.set(...matchedStation.position);
+          this.autopilotTargetName = matchedStation.name;
+          this.autopilotStopDist = 38;
+          this.autopilotTargetKind = 'station';
+        } else {
+          const nearbyNames = this.planets
+            .slice()
+            .sort(
+              (a, b) =>
+                this.shipPos.distanceTo(_v1.set(...a.position)) -
+                this.shipPos.distanceTo(_v2.set(...b.position))
+            )
+            .slice(0, 4)
+            .map((p) => p.name)
+            .join(', ');
+          return {
+            ok: false,
+            autopilotActive: false,
+            autopilotMode: 'off',
+            targetName: null,
+            distanceMeters: 0,
+            message: `Destination "${destination}" not found in sensor range. Nearby planets are: ${nearbyNames}.`,
+          };
+        }
+      }
+    } else {
+      const wantUndiscovered = query === 'undiscovered_planet' || query === 'new_planet';
+      const sorted = this.planets
+        .slice()
+        .map((p) => ({
+          planet: p,
+          dist: this.shipPos.distanceTo(_v1.set(...p.position)),
+        }))
+        .sort((a, b) => a.dist - b.dist);
+
+      let chosen = sorted.find(
+        (entry) =>
+          (!wantUndiscovered || !entry.planet.discovered) &&
+          entry.dist > entry.planet.radius + 78
+      );
+      if (!chosen) {
+        chosen = sorted.find((entry) => entry.dist > entry.planet.radius + 78) || sorted[0];
+      }
+
+      if (!chosen) {
+        return {
+          ok: false,
+          autopilotActive: false,
+          autopilotMode: 'off',
+          targetName: null,
+          distanceMeters: 0,
+          message: 'No planets found in nearby sectors.',
+        };
+      }
+
+      this.autopilotTargetPos.set(...chosen.planet.position);
+      this.autopilotTargetName = chosen.planet.name;
+      this.autopilotStopDist = chosen.planet.radius + 54;
+      this.autopilotTargetKind = 'planet';
+    }
+
+    this.autopilotActive = true;
+    this.autopilotMode = 'planet';
+    const distMeters = Math.max(
+      0,
+      Math.round(this.shipPos.distanceTo(this.autopilotTargetPos) - this.autopilotStopDist)
+    );
+    soundEngine.playTone(380, 580, 0.18, 'sine', 0.06);
+    this.showToast(
+      'Autopilot: Planet Approach',
+      `Drifting toward ${this.autopilotTargetName} (${distMeters}m).`,
+      'info'
+    );
+    this.emitHud();
+
+    return {
+      ok: true,
+      autopilotActive: true,
+      autopilotMode: 'planet',
+      targetName: this.autopilotTargetName,
+      distanceMeters: distMeters,
+      message: `Planet autopilot engaged. Drifting toward ${this.autopilotTargetName}, approximately ${distMeters} meters away.`,
+    };
+  }
+
+  public executeShipAction(action: string): { ok: boolean; message: string } {
+    switch (action) {
+      case 'land': {
+        if (this.landedPlanet) {
+          return { ok: false, message: `Already landed on ${this.landedPlanet.name}.` };
+        }
+        if (this.mode !== 'pilot' && this.mode !== 'interior') {
+          return { ok: false, message: 'Board the ship first before landing.' };
+        }
+        if (!this.nearPlanet) {
+          return {
+            ok: false,
+            message: 'No planet is currently within orbital landing range. Engage planet autopilot to approach a planet first.',
+          };
+        }
+        const planetName = this.nearPlanet.name;
+        this.autopilotActive = false;
+        this.autopilotMode = 'off';
+        this.autopilotTargetName = null;
+        this.landOnPlanet(this.nearPlanet);
+        return { ok: true, message: `Touchdown confirmed on ${planetName}.` };
+      }
+      case 'launch': {
+        if (!this.landedPlanet) {
+          return { ok: false, message: 'Ship is already in space.' };
+        }
+        const prev = this.landedPlanet.name;
+        this.launchFromPlanet();
+        return { ok: true, message: `Launched from ${prev} back into orbit.` };
+      }
+      case 'scan': {
+        if (this.equipment.scanner === 0 && this.mode !== 'pilot') {
+          return { ok: false, message: 'Deep Scanner has not been crafted yet.' };
+        }
+        if (this.scannerPulseCooldown > 0) {
+          return {
+            ok: false,
+            message: `Scanner recharging, ready in ${Math.ceil(this.scannerPulseCooldown)} seconds.`,
+          };
+        }
+        this.triggerScannerPulse();
+        return { ok: true, message: 'Deep scanner pulse transmitted.' };
+      }
+      case 'refill_suit': {
+        if (this.mode !== 'interior') {
+          return {
+            ok: false,
+            message: 'You must be inside the spaceship cabin to refill your suit.',
+          };
+        }
+        this.refillSuit();
+        return {
+          ok: true,
+          message: 'Suit oxygen, jetpack fuel, and integrity refilled to 100%.',
+        };
+      }
+      case 'walk_interior': {
+        if (this.mode === 'interior') {
+          return { ok: true, message: 'Already walking inside the ship cabin.' };
+        }
+        if (this.mode !== 'pilot') {
+          return { ok: false, message: 'You are outside the ship. Board the ship first.' };
+        }
+        this.enterInteriorFromPilot();
+        return { ok: true, message: 'Stepped away from the pilot seat into the ship cabin.' };
+      }
+      case 'pilot_seat': {
+        if (this.mode === 'pilot') {
+          return { ok: true, message: 'Already seated at the pilot console.' };
+        }
+        if (this.mode !== 'interior') {
+          return { ok: false, message: 'Board the ship interior first.' };
+        }
+        this.sitAtPilotConsole();
+        return { ok: true, message: 'Seated at the pilot console.' };
+      }
+      case 'exit_ship': {
+        if (this.mode !== 'pilot' && this.mode !== 'interior') {
+          return { ok: false, message: 'You are already outside the spaceship.' };
+        }
+        if (this.landedPlanet) {
+          this.autopilotActive = false;
+          this.autopilotMode = 'off';
+          this.autopilotTargetName = null;
+        }
+        this.quickExitShip();
+        return {
+          ok: true,
+          message: this.landedPlanet
+            ? `Exited airlock onto ${this.landedPlanet.name}.`
+            : this.autopilotActive
+            ? `Exited airlock into zero-G space. Ship autopilot (${this.autopilotTargetName}) remains active.`
+            : 'Exited airlock into zero-G space.',
+        };
+      }
+      case 'board_ship': {
+        if (this.mode === 'interior' || this.mode === 'pilot') {
+          return { ok: true, message: 'Already aboard the spaceship.' };
+        }
+        if (this.mode === 'eva') {
+          this.activateReturnTether();
+          return { ok: true, message: 'Emergency tether engaged. Returned inside airlock.' };
+        }
+        const dist = this.evaPos.distanceTo(this.shipPos);
+        if (dist < 22) {
+          this.boardShipInterior();
+          return { ok: true, message: 'Boarded spaceship cabin.' };
+        }
+        return {
+          ok: false,
+          message: `You are ${Math.round(dist)} meters from the landed ship. Move closer to board.`,
+        };
+      }
+      case 'toggle_camera': {
+        this.toggleCameraMode();
+        return {
+          ok: true,
+          message: `Camera switched to ${this.cameraMode}-person perspective.`,
+        };
+      }
+      case 'brake': {
+        if (this.mode !== 'pilot' && this.mode !== 'interior') {
+          return { ok: false, message: 'Ship brakes are only available aboard the ship.' };
+        }
+        this.brakeShip();
+        return { ok: true, message: 'Full inertial brakes applied. Ship stopped.' };
+      }
+      case 'eat_food': {
+        return this.eatFood();
+      }
+      default:
+        return { ok: false, message: `Unknown ship action: ${action}` };
+    }
+  }
+
+  public getShipTelemetry() {
+    const nearbyPlanets = this.planets
+      .slice()
+      .map((p) => ({
+        name: p.name,
+        biome: BIOME_CONFIG[p.biome].label,
+        distanceMeters: Math.round(this.shipPos.distanceTo(_v1.set(...p.position))),
+        discovered: p.discovered || this.discoveredPlanetMap.has(p.id),
+        rareResource: MATERIALS[p.rareResource].shortName,
+      }))
+      .sort((a, b) => a.distanceMeters - b.distanceMeters)
+      .slice(0, 5);
+
+    const nearbyStations = this.stations
+      .slice()
+      .map((s) => ({
+        name: s.name,
+        distanceMeters: Math.round(this.shipPos.distanceTo(_v1.set(...s.position))),
+      }))
+      .sort((a, b) => a.distanceMeters - b.distanceMeters)
+      .slice(0, 3);
+
+    const ores = MATERIAL_ORDER.map((id) => ({
+      id,
+      name: MATERIALS[id].name,
+      shortName: MATERIALS[id].shortName,
+      inSuit: this.suitInventory[id] ?? 0,
+      inShipCargo: this.shipStorage[id] ?? 0,
+      total: (this.suitInventory[id] ?? 0) + (this.shipStorage[id] ?? 0),
+    }));
+
+    const totalOreUnits = ores.reduce((sum, item) => sum + item.total, 0);
+
+    return {
+      mode: this.mode,
+      cameraMode: this.cameraMode,
+      sector: this.currentSector,
+      autopilotActive: this.autopilotActive,
+      autopilotMode: this.autopilotMode,
+      autopilotTarget: this.autopilotTargetName,
+      autopilotDistanceMeters:
+        this.autopilotActive && this.autopilotMode === 'planet'
+          ? Math.max(
+              0,
+              Math.round(this.shipPos.distanceTo(this.autopilotTargetPos) - this.autopilotStopDist)
+            )
+          : 0,
+      shipSpeedMetersPerSec: Math.round(this.shipVel.length()),
+      shipHull: Math.round(this.shipHull),
+      maxShipHull: this.maxShipHull,
+      shipHullPercent: Math.round((this.shipHull / this.maxShipHull) * 100),
+      shipSizeTier: this.equipment.ship_size,
+      oxygenPercent: Math.round((this.oxygen / this.getMaxOxygen()) * 100),
+      jetpackFuelPercent: Math.round((this.jetpackFuel / this.getMaxJetpackFuel()) * 100),
+      hungerPercent: Math.round(this.hunger),
+      foodRations: this.food,
+      credits: this.credits,
+      fishCount: this.fishCount,
+      fishingRodTier: this.equipment.fishing_rod,
+      tamedWolves: this.tamedWolvesCount,
+      suitHealthPercent: Math.round((this.suitHealth / this.maxSuitHealth) * 100),
+      lunaCommsRelayInstalled: this.equipment.luna_relay >= 1,
+      lunaInRange: this.isLunaInRange(),
+      distanceToShipMeters:
+        this.mode === 'eva' || this.mode === 'planet'
+          ? Math.round(this.evaPos.distanceTo(this.shipPos))
+          : 0,
+      landedOnPlanet: this.landedPlanet ? this.landedPlanet.name : null,
+      inOrbitalApproachOf: this.nearPlanet ? this.nearPlanet.name : null,
+      ores,
+      totalOreUnits,
+      nearbyPlanets,
+      nearbyStations,
+    };
+  }
+
   private exitShipToEva() {
     this.mode = 'eva';
+    this.resetFishing();
     this.grappleActive = false;
     this.grappleLine.visible = false;
     this.shipExterior.group.updateMatrixWorld(true);
@@ -1154,7 +1961,13 @@ export class SpaceExplorerEngine {
     this.evaPitch = 0;
     this.updateVisibilityForMode();
     soundEngine.playAirlock();
-    this.showToast('Zero-G Spacewalk', 'Jetpack uses fuel. If empty, drift & use Grappling Hook!', 'info');
+    this.showToast(
+      'Zero-G Spacewalk',
+      this.autopilotActive
+        ? `Ship autopilot (${this.autopilotTargetName}) is still active — use [T] Tether or Grapple [3] to return.`
+        : 'Jetpack uses fuel. If empty, drift & use Grappling Hook!',
+      'info'
+    );
     this.emitHud();
   }
 
@@ -1183,6 +1996,7 @@ export class SpaceExplorerEngine {
   }
 
   private boardShipInterior() {
+    this.resetFishing();
     this.grappleActive = false;
     this.grappleLine.visible = false;
     this.isUnderground = false;
@@ -1192,11 +2006,28 @@ export class SpaceExplorerEngine {
     this.evaVel.set(0, 0, 0);
     this.updateVisibilityForMode();
     soundEngine.playAirlock();
-    this.showToast('Boarded Spaceship', 'Click "Refill Suit" to replenish Oxygen & Jetpack Fuel.', 'success');
+    if (this.tamedWolvesCount > 0 && this.equipment.ship_size === 0) {
+      this.showToast(
+        'Boarded Spaceship',
+        'Craft Ship Hull Expansion [C] to make your ship big enough to see pet wolves inside!',
+        'info'
+      );
+    } else if (this.tamedWolvesCount > 0 && this.equipment.ship_size >= 1) {
+      this.showToast(
+        'Boarded Spaceship',
+        'Your pet wolves are aboard! Click "Refill Suit" to replenish O2 & Fuel.',
+        'success'
+      );
+    } else {
+      this.showToast('Boarded Spaceship', 'Click "Refill Suit" to replenish Oxygen & Jetpack Fuel.', 'success');
+    }
     this.emitHud();
   }
 
   private landOnPlanet(planet: PlanetData) {
+    this.autopilotActive = false;
+    this.autopilotMode = 'off';
+    this.autopilotTargetName = null;
     this.orbitalShipPos.copy(this.shipPos);
     this.orbitalShipQuat.copy(this.shipQuat);
 
@@ -1211,6 +2042,24 @@ export class SpaceExplorerEngine {
     }
     this.activeSurface = buildPlanetSurface(planet, this.maxAnisotropy);
     this.surfaceGroupContainer.add(this.activeSurface.group);
+
+    // Spawn player's previously tamed wolf companions near the landing pad
+    for (let w = 0; w < this.tamedWolvesCount; w++) {
+      const ang = (w / Math.max(1, this.tamedWolvesCount)) * Math.PI * 2;
+      const wx = 8.5 + Math.cos(ang) * 3.5;
+      const wz = 4.5 + Math.sin(ang) * 3.5;
+      const wy = this.activeSurface.heightAt(wx, wz);
+      const companion = buildPlanetAnimal(
+        `companion_wolf_${w}_${Date.now()}`,
+        'wolf',
+        planet.biome,
+        new THREE.Vector3(wx, wy, wz),
+        (w + 1) * 0.27,
+        true
+      );
+      this.activeSurface.group.add(companion.group);
+      this.activeSurface.animals.push(companion);
+    }
 
     this.spaceGroup.visible = false;
     this.surfaceGroupContainer.visible = true;
@@ -1229,10 +2078,11 @@ export class SpaceExplorerEngine {
     this.interiorYaw = Math.PI;
     this.updateVisibilityForMode();
     soundEngine.playLanding();
+    this.advanceTutorialStep(4);
     this.saveProgress();
     this.showToast(
       `Landed on ${planet.name}`,
-      `${cfg.label} · Exit Airlock [E], then descend the Mine Shaft for ores!`,
+      `${cfg.label} · Breathable O2 · Watch for Bears, forage Berries & tame Wolves!`,
       'success'
     );
     this.emitHud();
@@ -1241,6 +2091,7 @@ export class SpaceExplorerEngine {
   private launchFromPlanet() {
     if (!this.landedPlanet) return;
     const prevName = this.landedPlanet.name;
+    this.resetFishing();
     this.landedPlanet = null;
     this.activeSurface = null;
     this.isUnderground = false;
@@ -1285,30 +2136,39 @@ export class SpaceExplorerEngine {
   private getContextPrompt(): ContextPrompt | null {
     if (this.mode === 'interior') {
       const p = this.interiorPos;
-      if (p.distanceTo(this.shipInterior.pilotStation) < 1.9) {
+      const s = this.getInteriorScale();
+      const nearStation = (st: THREE.Vector3, dist: number) =>
+        Math.hypot(p.x - st.x * s.x, p.z - st.z * s.z) < dist;
+
+      if (nearStation(this.shipInterior.pilotStation, 2.0)) {
         return this.landedPlanet
           ? { key: 'E', label: 'Pilot / Launch to Orbit [L]', action: 'pilot' }
           : { key: 'E', label: 'Sit at Pilot Console', action: 'pilot' };
       }
-      if (p.distanceTo(this.shipInterior.craftingStation) < 2.0) {
+      if (nearStation(this.shipInterior.craftingStation, 2.1)) {
         return { key: 'E', label: 'Open Crafting Table', action: 'craft' };
       }
-      if (p.distanceTo(this.shipInterior.storageStation) < 2.0) {
+      if (nearStation(this.shipInterior.storageStation, 2.1)) {
         return { key: 'E', label: 'Open Cargo Storage', action: 'storage' };
       }
-      if (p.distanceTo(this.shipInterior.oxygenStation) < 2.1) {
+      if (nearStation(this.shipInterior.oxygenStation, 2.2)) {
         return { key: 'E', label: 'Refill Suit (O2 & Jetpack Fuel)', action: 'recharge' };
       }
-      if (p.distanceTo(this.shipInterior.airlockStation) < 2.1) {
+      if (nearStation(this.shipInterior.airlockStation, 2.2)) {
         return {
           key: 'E',
           label: this.landedPlanet ? `Exit onto ${this.landedPlanet.name}` : 'Exit Airlock (Zero-G Space)',
           action: 'exit',
         };
       }
+      for (const wolf of this.interiorWolves) {
+        if (Math.hypot(p.x - wolf.group.position.x * s.x, p.z - wolf.group.position.z * s.z) < 2.2) {
+          return { key: 'E', label: 'Pet Companion Wolf', action: 'pet_wolf' };
+        }
+      }
     } else if (this.mode === 'eva' || this.mode === 'planet') {
       const distToShip = this.evaPos.distanceTo(this.shipPos);
-      if (distToShip < 10.5) {
+      if (distToShip < 10.5 * this.getShipScaleFactor()) {
         return { key: 'E', label: 'Board Spaceship Interior', action: 'board' };
       }
       if (this.mode === 'eva') {
@@ -1319,6 +2179,30 @@ export class SpaceExplorerEngine {
         }
       }
       if (this.mode === 'planet' && this.activeSurface) {
+        for (const animal of this.activeSurface.animals) {
+          if (
+            animal.hp > 0 &&
+            animal.kind === 'wolf' &&
+            !animal.tamed &&
+            !animal.hostile &&
+            animal.group.position.distanceTo(this.evaPos) < 5.5
+          ) {
+            return {
+              key: 'E',
+              label: this.food > 0 ? 'Feed & Tame Wolf (1 Food)' : 'Need Food to Tame Wolf (Harvest Bushes)',
+              action: 'tame_wolf',
+            };
+          }
+        }
+        for (const bush of this.activeSurface.forageBushes) {
+          if (!bush.harvested && bush.group.position.distanceTo(this.evaPos) < 4.5) {
+            return {
+              key: 'E',
+              label: `Harvest Starberry Food (+${bush.foodAmount})`,
+              action: 'harvest_food',
+            };
+          }
+        }
         for (const node of this.activeSurface.mineables) {
           if (node.isDiscovery && !node.discovered && node.mesh.position.distanceTo(this.evaPos) < 7.5) {
             return { key: 'E', label: 'Scan Ancient Relic', action: 'discover_relic' };
@@ -1360,6 +2244,86 @@ export class SpaceExplorerEngine {
       case 'collect':
         this.collectNearbyPickups(6.0);
         break;
+      case 'pet_wolf':
+        soundEngine.playPickup(false);
+        this.showToast('Happy Companion Wolf!', 'Your pet wolf wags its tail beside you.', 'success');
+        break;
+      case 'tame_wolf':
+        if (this.activeSurface) {
+          if (this.food <= 0) {
+            this.showToast('No Food to Feed Wolf', 'Harvest Starberry Bushes or hunt Bears/Boars first.', 'warning');
+            break;
+          }
+          let nearestWolf: PlanetAnimalRef | null = null;
+          let bestDist = 5.6;
+          for (const a of this.activeSurface.animals) {
+            if (a.hp > 0 && a.kind === 'wolf' && !a.tamed && !a.hostile) {
+              const d = a.group.position.distanceTo(this.evaPos);
+              if (d < bestDist) {
+                bestDist = d;
+                nearestWolf = a;
+              }
+            }
+          }
+          if (nearestWolf) {
+            this.food -= 1;
+            nearestWolf.tamed = true;
+            nearestWolf.hostile = false;
+            nearestWolf.name = 'Tamed Wolf';
+            nearestWolf.hp = nearestWolf.maxHp;
+            if (nearestWolf.collarMesh) nearestWolf.collarMesh.visible = true;
+            if (nearestWolf.eyeMeshes) {
+              nearestWolf.eyeMeshes.forEach((eye) => {
+                (eye.material as THREE.MeshBasicMaterial).color.setHex(0x22d3ee);
+              });
+            }
+            this.tamedWolvesCount += 1;
+            this.syncInteriorWolves();
+            this.advanceTutorialStep(5);
+            soundEngine.playDiscovery();
+            this.showToast(
+              'Wolf Tamed!',
+              this.equipment.ship_size >= 1
+                ? 'Your companion wolf follows you outside and rests inside your expanded ship!'
+                : 'Follows you outside! Upgrade Ship Hull Size [C] to also see pets inside.',
+              'success'
+            );
+            this.saveProgress();
+            this.emitHud();
+          }
+        }
+        break;
+      case 'harvest_food':
+        if (this.activeSurface) {
+          let nearestBush: ForageBushRef | null = null;
+          let bestDist = 4.6;
+          for (const b of this.activeSurface.forageBushes) {
+            if (!b.harvested) {
+              const d = b.group.position.distanceTo(this.evaPos);
+              if (d < bestDist) {
+                bestDist = d;
+                nearestBush = b;
+              }
+            }
+          }
+          if (nearestBush) {
+            nearestBush.harvested = true;
+            nearestBush.berries.forEach((berry) => {
+              berry.visible = false;
+            });
+            this.food += nearestBush.foodAmount;
+            this.advanceTutorialStep(5);
+            soundEngine.playPickup(false);
+            this.showToast(
+              `Harvested +${nearestBush.foodAmount} Food`,
+              'Press [H] to eat or feed to a Wild Wolf [E] to tame it.',
+              'success'
+            );
+            this.saveProgress();
+            this.emitHud();
+          }
+        }
+        break;
       case 'discover_relic':
         if (this.activeSurface && this.landedPlanet) {
           const relic = this.activeSurface.mineables.find((n) => n.isDiscovery && !n.discovered);
@@ -1367,9 +2331,11 @@ export class SpaceExplorerEngine {
             relic.discovered = true;
             this.addMaterialToSuit(relic.material, relic.amount);
             this.addMaterialToSuit('rare_metal', 2);
+            this.credits += 30;
+            this.advanceTutorialStep(5);
             soundEngine.playDiscovery();
             this.showToast(
-              'Ancient Relic Decoded',
+              'Ancient Relic Decoded (+30 CR)',
               `+${relic.amount} ${MATERIALS[relic.material].shortName} & +2 Rare Metal`,
               'rare'
             );
@@ -1389,6 +2355,86 @@ export class SpaceExplorerEngine {
 
     if (this.activeTool === 'scanner') {
       this.triggerScannerPulse();
+      return;
+    }
+
+    if (this.activeTool === 'fishing_rod') {
+      if (this.mode !== 'planet' || !this.activeSurface || this.activeSurface.waterLevel === null) {
+        this.showToast(
+          'No Water Here',
+          'Land on a Forest, Ocean, or Island Alien world with water lagoons to fish!',
+          'warning'
+        );
+        return;
+      }
+
+      if (this.fishingState === 'biting') {
+        this.reelInFishCatch();
+        return;
+      }
+
+      if (this.fishingState === 'waiting') {
+        this.resetFishing();
+        this.showToast('Reeled In Line', 'Cast onto water when ready to fish.', 'info');
+        this.emitHud();
+        return;
+      }
+
+      const waterY = this.activeSurface.waterLevel;
+      this.camera.getWorldDirection(_v1);
+      const maxRange = this.equipment.fishing_rod >= 2 ? 38 : 26;
+      let castX: number | null = null;
+      let castZ: number | null = null;
+
+      if (_v1.y < -0.02) {
+        const t = (waterY - this.camera.position.y) / _v1.y;
+        if (t > 1.5 && t <= maxRange) {
+          const hx = this.camera.position.x + _v1.x * t;
+          const hz = this.camera.position.z + _v1.z * t;
+          if (Math.abs(hx) < 168 && Math.abs(hz) < 168) {
+            const ground = this.activeSurface.heightAt(hx, hz, waterY);
+            if (ground < waterY - 0.35) {
+              castX = hx;
+              castZ = hz;
+            }
+          }
+        }
+      }
+
+      // Helpful forward-water fallback when standing right on the shoreline looking slightly up
+      if (castX === null || castZ === null) {
+        for (const dist of [7, 11, 15, 20]) {
+          const fx = this.evaPos.x - Math.sin(this.evaYaw) * dist;
+          const fz = this.evaPos.z - Math.cos(this.evaYaw) * dist;
+          if (Math.abs(fx) < 168 && Math.abs(fz) < 168) {
+            const g = this.activeSurface.heightAt(fx, fz, waterY);
+            if (g < waterY - 0.45) {
+              castX = fx;
+              castZ = fz;
+              break;
+            }
+          }
+        }
+      }
+
+      if (castX !== null && castZ !== null) {
+        this.fishingState = 'waiting';
+        this.fishingBobber.position.set(castX, waterY, castZ);
+        this.fishingBobber.visible = true;
+        this.fishingLine.visible = true;
+        this.targetFish = null;
+        this.fishingBiteTimer =
+          this.equipment.fishing_rod >= 2 ? 1.1 + Math.random() * 1.4 : 1.9 + Math.random() * 2.1;
+        soundEngine.playSplash();
+        this.showToast('Line Cast!', 'Wait for the bobber to plunge, then Left-Click to reel in!', 'info');
+        this.emitHud();
+      } else {
+        this.showToast(
+          'Aim at Water',
+          'Walk to a water lagoon or ocean shoreline and Left-Click to cast your rod.',
+          'info'
+        );
+      }
       return;
     }
 
@@ -1424,6 +2470,12 @@ export class SpaceExplorerEngine {
       if (hits.length > 0) {
         this.grappleActive = true;
         this.grapplePoint.copy(hits[0].point);
+        this.grappleAttachedToShip = this.shipExterior.hullMeshes.includes(hits[0].object as THREE.Mesh);
+        if (this.grappleAttachedToShip) {
+          this.shipExterior.group.updateMatrixWorld(true);
+          this.grappleLocalOffset.copy(hits[0].point);
+          this.shipExterior.group.worldToLocal(this.grappleLocalOffset);
+        }
         this.grappleLength = Math.max(4, this.evaPos.distanceTo(this.grapplePoint));
         this.grappleLine.visible = true;
         soundEngine.playGrappleFire();
@@ -1458,6 +2510,118 @@ export class SpaceExplorerEngine {
   }
 
   private updateToolsAndTargeting(dt: number) {
+    this.shipLaserLineR.visible = false;
+
+    // Spaceship Twin Pulse Cannons in Pilot Mode (can blast incoming meteors & asteroids!)
+    if (this.mode === 'pilot' && !this.landedPlanet) {
+      this.raycaster.setFromCamera(new THREE.Vector2(0, 0), this.camera);
+      this.raycaster.far = 360;
+
+      const meteorMeshes = this.meteors
+        .filter((m) => m.hp > 0 && m.group.visible)
+        .map((m) => m.rockMesh);
+      const astMeshes = this.asteroids
+        .filter((a) => a.hp > 0 && a.mesh.visible)
+        .map((a) => a.mesh);
+
+      let hitPoint: THREE.Vector3 | null = null;
+      let hitMeteor: SpaceMeteor | undefined;
+      let hitAst: SpaceAsteroid | undefined;
+      let targetLabel: string | null = null;
+
+      const hits = this.raycaster.intersectObjects([...meteorMeshes, ...astMeshes], false);
+      if (hits.length > 0) {
+        hitPoint = hits[0].point;
+        const hitObj = hits[0].object;
+        hitMeteor = this.meteors.find((m) => m.rockMesh === hitObj);
+        if (hitMeteor) {
+          targetLabel = `Incoming Meteor (${Math.ceil(hitMeteor.hp)} HP · Left-Click to Shoot)`;
+        } else {
+          hitAst = this.asteroids.find((a) => a.mesh === hitObj);
+          if (hitAst) {
+            targetLabel = `${MATERIALS[hitAst.material].shortName} Asteroid (${Math.ceil(hitAst.hp)} HP · Left-Click to Blast)`;
+          }
+        }
+      }
+
+      this.crosshairTarget = targetLabel;
+
+      if (this.isPrimaryDown) {
+        const extScale = this.getShipScaleFactor();
+        const portStart = _v1.set(-2.0 * extScale, -0.1, -2.5 * extScale).applyQuaternion(this.shipQuat).add(this.shipPos);
+        const starStart = _v2.set(2.0 * extScale, -0.1, -2.5 * extScale).applyQuaternion(this.shipQuat).add(this.shipPos);
+        const endPos = _v3;
+
+        if (hitPoint && this.camera.position.distanceTo(hitPoint) <= 350) {
+          endPos.copy(hitPoint);
+        } else {
+          this.camera.getWorldDirection(_v4);
+          endPos.copy(this.camera.position).addScaledVector(_v4, 240);
+        }
+
+        const posL = this.laserLine.geometry.attributes.position as THREE.BufferAttribute;
+        posL.setXYZ(0, portStart.x, portStart.y, portStart.z);
+        posL.setXYZ(1, endPos.x, endPos.y, endPos.z);
+        posL.needsUpdate = true;
+
+        const posR = this.shipLaserLineR.geometry.attributes.position as THREE.BufferAttribute;
+        posR.setXYZ(0, starStart.x, starStart.y, starStart.z);
+        posR.setXYZ(1, endPos.x, endPos.y, endPos.z);
+        posR.needsUpdate = true;
+
+        const cannonColor = hitMeteor ? 0xfacc15 : 0x38bdf8;
+        (this.laserLine.material as THREE.LineBasicMaterial).color.setHex(cannonColor);
+        (this.shipLaserLineR.material as THREE.LineBasicMaterial).color.setHex(cannonColor);
+        this.laserLine.visible = true;
+        this.shipLaserLineR.visible = true;
+        this.advanceTutorialStep(1);
+
+        this.laserPulseTimer -= dt;
+        if (this.laserPulseTimer <= 0) {
+          this.laserPulseTimer = 0.14;
+          soundEngine.playLaserPulse();
+        }
+
+        if (hitPoint && this.camera.position.distanceTo(hitPoint) <= 350) {
+          if (hitMeteor) {
+            hitMeteor.hp -= 44 * dt;
+            if (hitMeteor.hp <= 0) {
+              const rewardAmt = hitMeteor.radius > 2.2 ? 2 : 1;
+              this.shipStorage[hitMeteor.reward] = (this.shipStorage[hitMeteor.reward] ?? 0) + rewardAmt;
+              this.credits += 15;
+              soundEngine.playImpact();
+              soundEngine.playPickup(hitMeteor.reward === 'crystal');
+              this.showToast(
+                `Meteor Destroyed! (+${rewardAmt} ${MATERIALS[hitMeteor.reward].shortName}, +15 CR)`,
+                'Threat neutralized & ore added to Ship Cargo.',
+                'success'
+              );
+              this.resetMeteor(hitMeteor, false);
+              this.saveProgress();
+            }
+          } else if (hitAst) {
+            hitAst.hp -= 24 * dt;
+            if (hitAst.hp <= 0) {
+              hitAst.mesh.visible = false;
+              this.collectedEntityIds.add(hitAst.id);
+              this.shipStorage[hitAst.material] = (this.shipStorage[hitAst.material] ?? 0) + hitAst.amount;
+              soundEngine.playPickup(hitAst.material === 'rare_metal' || hitAst.material === 'crystal');
+              this.showToast(
+                `Blasted +${hitAst.amount} ${MATERIALS[hitAst.material].shortName}`,
+                'Asteroid ore beamed into Ship Cargo.',
+                'success'
+              );
+              this.saveProgress();
+            }
+          }
+        }
+      } else {
+        this.laserLine.visible = false;
+        this.shipLaserLineR.visible = false;
+      }
+      return;
+    }
+
     if (this.mode !== 'eva' && this.mode !== 'planet') {
       this.laserLine.visible = false;
       this.crosshairTarget = null;
@@ -1465,47 +2629,90 @@ export class SpaceExplorerEngine {
     }
 
     this.raycaster.setFromCamera(new THREE.Vector2(0, 0), this.camera);
-    this.raycaster.far = 95;
+    this.raycaster.far = this.mode === 'eva' ? 165 : 95;
 
     let targetLabel: string | null = null;
     let hitPoint: THREE.Vector3 | null = null;
     let hitAst: SpaceAsteroid | undefined;
+    let hitMeteor: SpaceMeteor | undefined;
     let hitNode: MineableNode | undefined;
+    let hitAnimal: PlanetAnimalRef | undefined;
     let hitShip = false;
 
     if (this.mode === 'eva') {
+      const meteorMeshes = this.meteors.filter((m) => m.hp > 0 && m.group.visible).map((m) => m.rockMesh);
       const astMeshes = this.asteroids.filter((a) => a.hp > 0 && a.mesh.visible).map((a) => a.mesh);
-      const checkList: THREE.Object3D[] = [...astMeshes, ...this.shipExterior.hullMeshes];
+      const checkList: THREE.Object3D[] = [...meteorMeshes, ...astMeshes, ...this.shipExterior.hullMeshes];
       const hits = this.raycaster.intersectObjects(checkList, false);
       if (hits.length > 0) {
         const hitObj = hits[0].object;
         hitPoint = hits[0].point;
-        hitAst = this.asteroids.find((a) => a.mesh === hitObj);
-        if (hitAst) {
-          targetLabel = `${MATERIALS[hitAst.material].shortName} Asteroid (${Math.ceil(hitAst.hp)} HP)`;
-        } else if (this.shipExterior.hullMeshes.includes(hitObj as THREE.Mesh)) {
-          hitShip = true;
-          targetLabel = `Spaceship Hull (${Math.round(this.shipHull)}%)`;
+        hitMeteor = this.meteors.find((m) => m.rockMesh === hitObj);
+        if (hitMeteor) {
+          targetLabel = `Incoming Meteor (${Math.ceil(hitMeteor.hp)} HP)`;
+        } else {
+          hitAst = this.asteroids.find((a) => a.mesh === hitObj);
+          if (hitAst) {
+            targetLabel = `${MATERIALS[hitAst.material].shortName} Asteroid (${Math.ceil(hitAst.hp)} HP)`;
+          } else if (this.shipExterior.hullMeshes.includes(hitObj as THREE.Mesh)) {
+            hitShip = true;
+            targetLabel = `Spaceship Hull (${Math.round(this.shipHull)}/${this.maxShipHull})`;
+          }
         }
       }
     } else if (this.mode === 'planet' && this.activeSurface) {
       const nodeMeshes = this.activeSurface.mineables.filter((n) => n.hp > 0 && n.mesh.visible).map((n) => n.mesh);
-      const checkList: THREE.Object3D[] = [...nodeMeshes, ...this.shipExterior.hullMeshes];
+      const animalGroups = this.activeSurface.animals.filter((a) => a.hp > 0 && a.group.visible).map((a) => a.group);
+      const checkList: THREE.Object3D[] = [...nodeMeshes, ...animalGroups, ...this.shipExterior.hullMeshes];
       const hits = this.raycaster.intersectObjects(checkList, true);
       if (hits.length > 0) {
         hitPoint = hits[0].point;
         let cur: THREE.Object3D | null = hits[0].object;
-        while (cur && !hitNode) {
+        while (cur && !hitNode && !hitAnimal) {
           hitNode = this.activeSurface.mineables.find((n) => n.mesh === cur);
+          hitAnimal = this.activeSurface.animals.find((a) => a.group === cur);
           if (this.shipExterior.hullMeshes.includes(cur as THREE.Mesh)) {
             hitShip = true;
           }
           cur = cur.parent;
         }
-        if (hitNode) {
+        if (hitAnimal) {
+          targetLabel = hitAnimal.tamed
+            ? `${hitAnimal.name} · Loyal Companion`
+            : hitAnimal.kind === 'wolf' && hitAnimal.hostile
+            ? `${hitAnimal.name} (${Math.ceil(hitAnimal.hp)} HP · Hostile)`
+            : hitAnimal.kind === 'wolf'
+            ? `${hitAnimal.name} (${Math.ceil(hitAnimal.hp)} HP · Neutral · Feed [E] to Tame)`
+            : hitAnimal.kind === 'deer'
+            ? `${hitAnimal.name} (${Math.ceil(hitAnimal.hp)} HP · Neutral)`
+            : hitAnimal.kind === 'bear'
+            ? `${hitAnimal.name} (${Math.ceil(hitAnimal.hp)} HP · Aggressive)`
+            : `${hitAnimal.name} (${Math.ceil(hitAnimal.hp)} HP)`;
+        } else if (hitNode) {
           targetLabel = `${hitNode.label} (${Math.ceil(hitNode.hp)} HP)`;
         } else if (hitShip) {
-          targetLabel = `Spaceship Hull (${Math.round(this.shipHull)}%)`;
+          targetLabel = `Spaceship Hull (${Math.round(this.shipHull)}/${this.maxShipHull})`;
+        }
+      }
+    }
+
+    if (!targetLabel && this.mode === 'planet' && this.activeTool === 'fishing_rod') {
+      if (this.fishingState === 'biting') {
+        targetLabel = 'FISH ON HOOK! Left-Click to Reel In!';
+      } else if (this.fishingState === 'waiting') {
+        targetLabel = 'Bobber Floating... Watch for a Bite!';
+      } else if (this.activeSurface?.waterLevel !== null && this.activeSurface) {
+        this.camera.getWorldDirection(_v1);
+        if (_v1.y < -0.02) {
+          const t = (this.activeSurface.waterLevel - this.camera.position.y) / _v1.y;
+          const maxR = this.equipment.fishing_rod >= 2 ? 38 : 26;
+          if (t > 1.5 && t <= maxR) {
+            const hx = this.camera.position.x + _v1.x * t;
+            const hz = this.camera.position.z + _v1.z * t;
+            if (this.activeSurface.heightAt(hx, hz, this.activeSurface.waterLevel) < this.activeSurface.waterLevel - 0.35) {
+              targetLabel = 'Water Lagoon · Left-Click to Cast Fishing Rod';
+            }
+          }
         }
       }
     }
@@ -1523,8 +2730,9 @@ export class SpaceExplorerEngine {
         startPos.copy(this.evaPos).add(new THREE.Vector3(0, 0.35, 0));
       }
 
+      const beamReach = hitMeteor ? 155 : 46;
       const endPos = _v2;
-      if (hitPoint && startPos.distanceTo(hitPoint) <= 46) {
+      if (hitPoint && startPos.distanceTo(hitPoint) <= beamReach) {
         endPos.copy(hitPoint);
       } else {
         this.camera.getWorldDirection(_v3);
@@ -1555,17 +2763,34 @@ export class SpaceExplorerEngine {
         }
       }
 
-      if (hitPoint && startPos.distanceTo(hitPoint) <= 46) {
+      if (hitPoint && startPos.distanceTo(hitPoint) <= beamReach) {
         if (this.activeTool === 'repair_tool' && hitShip) {
           if (this.shipHull < this.maxShipHull) {
-            const repairRate = 12 * this.equipment.repair_tool;
+            const repairRate = 14 * this.equipment.repair_tool;
             this.shipHull = Math.min(this.maxShipHull, this.shipHull + repairRate * dt);
           }
         } else if (this.activeTool === 'hand_beam' || this.activeTool === 'mining_laser') {
           const dps =
             this.activeTool === 'mining_laser' ? 18 + this.equipment.mining_laser * 14 : 9;
 
-          if (hitAst) {
+          if (hitMeteor) {
+            hitMeteor.hp -= (dps + 16) * dt;
+            this.advanceTutorialStep(1);
+            if (hitMeteor.hp <= 0) {
+              const rewardAmt = hitMeteor.radius > 2.2 ? 2 : 1;
+              this.addMaterialToSuit(hitMeteor.reward, rewardAmt);
+              this.credits += 15;
+              soundEngine.playImpact();
+              soundEngine.playPickup(hitMeteor.reward === 'crystal');
+              this.showToast(
+                `Meteor Destroyed! (+${rewardAmt} ${MATERIALS[hitMeteor.reward].shortName}, +15 CR)`,
+                'Collected ore & bounty Credits from shattered meteor.',
+                'success'
+              );
+              this.resetMeteor(hitMeteor, false);
+              this.saveProgress();
+            }
+          } else if (hitAst) {
             hitAst.hp -= dps * dt;
             if (hitAst.hp <= 0) {
               hitAst.mesh.visible = false;
@@ -1592,6 +2817,38 @@ export class SpaceExplorerEngine {
               );
               this.saveProgress();
             }
+          } else if (hitAnimal && !hitAnimal.tamed) {
+            if (hitAnimal.kind === 'wolf' && !hitAnimal.hostile) {
+              hitAnimal.hostile = true;
+              hitAnimal.name = 'Angry Wolf';
+              if (hitAnimal.eyeMeshes) {
+                hitAnimal.eyeMeshes.forEach((eye) => {
+                  (eye.material as THREE.MeshBasicMaterial).color.setHex(0xef4444);
+                });
+              }
+              this.showToast(
+                'Wild Wolf Provoked!',
+                'Wolves fight back when attacked — watch out!',
+                'warning'
+              );
+            } else if (hitAnimal.kind === 'bear') {
+              hitAnimal.provoked = true;
+            } else if (hitAnimal.kind === 'deer') {
+              hitAnimal.fleeTimer = 4.5;
+            }
+
+            hitAnimal.hp -= dps * dt;
+            if (hitAnimal.hp <= 0) {
+              hitAnimal.group.visible = false;
+              this.food += hitAnimal.foodDrop;
+              soundEngine.playPickup(false);
+              this.showToast(
+                `Collected +${hitAnimal.foodDrop} Food`,
+                `Harvested from ${hitAnimal.name}.`,
+                'success'
+              );
+              this.saveProgress();
+            }
           }
         }
       }
@@ -1601,6 +2858,12 @@ export class SpaceExplorerEngine {
 
     // Grapple Tether visual & physics (works even when Jetpack fuel is empty!)
     if (this.grappleActive) {
+      if (this.grappleAttachedToShip) {
+        this.grapplePoint
+          .copy(this.grappleLocalOffset)
+          .applyQuaternion(this.shipQuat)
+          .add(this.shipPos);
+      }
       const startPos = _v1;
       if (this.cameraMode === 'first') {
         this.heldTool.tip.getWorldPosition(startPos);
@@ -1642,11 +2905,228 @@ export class SpaceExplorerEngine {
     } else {
       this.grappleLine.visible = false;
     }
+
+    // Fishing line from rod tip to floating bobber
+    if (this.fishingState !== 'idle' && this.fishingBobber.visible) {
+      const startPos = _v1;
+      if (this.cameraMode === 'first') {
+        this.heldTool.rodTip.getWorldPosition(startPos);
+      } else {
+        startPos.copy(this.evaPos).add(new THREE.Vector3(0.25, 0.35, 0));
+      }
+      const posAttr = this.fishingLine.geometry.attributes.position as THREE.BufferAttribute;
+      posAttr.setXYZ(0, startPos.x, startPos.y, startPos.z);
+      posAttr.setXYZ(1, this.fishingBobber.position.x, this.fishingBobber.position.y, this.fishingBobber.position.z);
+      posAttr.needsUpdate = true;
+      this.fishingLine.visible = true;
+    } else {
+      this.fishingLine.visible = false;
+    }
   }
 
   // --- Per-Frame Physics ---
 
+  private updateAutopilot(dt: number) {
+    if (!this.autopilotActive || this.landedPlanet) return;
+
+    if (this.autopilotMode === 'space_drift') {
+      const outsideShip = this.mode === 'eva';
+      const cruiseSpeed = outsideShip ? 12 : 62 + this.equipment.ship_engine * 25;
+
+      this.tutorialFlightTimer += dt;
+      if (this.tutorialFlightTimer >= 1.2) {
+        this.advanceTutorialStep(0);
+      }
+
+      const forward = new THREE.Vector3(0, 0, -1).applyQuaternion(this.shipQuat).normalize();
+      const steerDir = forward.clone();
+      const away = new THREE.Vector3();
+      const tangent = new THREE.Vector3();
+      let avoidingPlanet = false;
+
+      // Smoothly bank and curve tangentially around planets in our drift path
+      for (const pRef of this.planetMeshes) {
+        const dP = this.shipPos.distanceTo(pRef.group.position);
+        const avoidRadius = pRef.data.radius + 118;
+        const minSafe = pRef.data.radius + 36;
+        if (dP < avoidRadius) {
+          away.subVectors(this.shipPos, pRef.group.position).normalize();
+          const towardDot = forward.dot(away);
+          if (towardDot < 0.45 || dP < minSafe + 24) {
+            avoidingPlanet = true;
+            tangent.copy(forward).addScaledVector(away, -towardDot);
+            if (tangent.lengthSq() < 0.001) {
+              tangent.crossVectors(away, Math.abs(away.y) > 0.9 ? _altUp : _worldUp);
+            }
+            tangent.normalize();
+            const urgency = THREE.MathUtils.clamp(
+              (avoidRadius - dP) / (avoidRadius - minSafe),
+              0.08,
+              1.35
+            );
+            const radialBias = dP < minSafe + 18 ? 1.5 : 0.45;
+            steerDir
+              .addScaledVector(tangent, urgency * 2.4)
+              .addScaledVector(away, urgency * radialBias);
+          }
+        }
+      }
+
+      if (avoidingPlanet && steerDir.lengthSq() > 0.0001) {
+        steerDir.normalize();
+        const upRef = Math.abs(steerDir.y) > 0.92 ? _altUp : _worldUp;
+        _v1.copy(this.shipPos).addScaledVector(steerDir, 60);
+        _mat4.lookAt(this.shipPos, _v1, upRef);
+        _q1.setFromRotationMatrix(_mat4);
+        this.shipQuat.slerp(_q1, 1 - Math.exp(-3.2 * dt));
+      }
+
+      const updatedForward = _v4.set(0, 0, -1).applyQuaternion(this.shipQuat);
+      const desiredVel = _v3.copy(updatedForward).multiplyScalar(cruiseSpeed);
+      this.shipVel.lerp(desiredVel, 1 - Math.exp(-2.4 * dt));
+      this.shipPos.addScaledVector(this.shipVel, dt);
+      this.syncActiveSectors(false);
+
+      // Gentle obstacle clearance while drifting through infinite space
+      for (const ast of this.asteroids) {
+        if (ast.hp <= 0 || !ast.mesh.visible) continue;
+        const dAst = this.shipPos.distanceTo(ast.mesh.position);
+        const minD = ast.radius + 5.5;
+        if (dAst < minD) {
+          const push = _v4.subVectors(this.shipPos, ast.mesh.position).normalize();
+          this.shipPos.copy(ast.mesh.position).addScaledVector(push, minD + 0.5);
+        }
+      }
+      for (const pRef of this.planetMeshes) {
+        const dP = this.shipPos.distanceTo(pRef.group.position);
+        const minD = pRef.data.radius + 26;
+        if (dP < minD) {
+          const push = _v4.subVectors(this.shipPos, pRef.group.position).normalize();
+          this.shipPos.copy(pRef.group.position).addScaledVector(push, minD);
+        }
+      }
+
+      const flameScale = 0.55 + Math.sin(this.simTime * 18) * 0.06;
+      this.shipExterior.thrusterLeft.scale.set(1, 1, flameScale);
+      this.shipExterior.thrusterRight.scale.set(1, 1, flameScale);
+      this.shipExterior.thrusterGlowLeft.intensity = 1.6;
+
+      if (this.mode === 'pilot') {
+        this.camera.fov = THREE.MathUtils.damp(this.camera.fov, 74, 5, dt);
+        this.camera.updateProjectionMatrix();
+      }
+      return;
+    }
+
+    let standoffPos: THREE.Vector3;
+    if (this.autopilotTargetKind === 'home') {
+      standoffPos = _v1.copy(this.autopilotTargetPos);
+    } else {
+      const offset = _v4.copy(this.shipPos).sub(this.autopilotTargetPos);
+      if (offset.lengthSq() < 1) {
+        offset.set(0, 0, 1);
+      } else {
+        offset.normalize();
+      }
+      standoffPos = _v1.copy(this.autopilotTargetPos).addScaledVector(offset, this.autopilotStopDist);
+    }
+
+    const toDest = _v2.copy(standoffPos).sub(this.shipPos);
+    const dist = toDest.length();
+
+    if (dist < 14) {
+      this.shipVel.multiplyScalar(Math.exp(-8 * dt));
+      if (this.shipVel.length() < 3.5 || dist < 8) {
+        this.shipVel.set(0, 0, 0);
+        this.shipAngVel.set(0, 0, 0);
+        const arrivedName = this.autopilotTargetName || 'Destination';
+        const wasPlanet = this.autopilotTargetKind === 'planet';
+        this.autopilotActive = false;
+        this.autopilotMode = 'off';
+        this.autopilotTargetName = null;
+        this.shipExterior.thrusterLeft.scale.set(1, 1, 0.25);
+        this.shipExterior.thrusterRight.scale.set(1, 1, 0.25);
+        this.shipExterior.thrusterGlowLeft.intensity = 1.2;
+        soundEngine.playTone(440, 660, 0.2, 'sine', 0.06);
+        this.showToast(
+          `Autopilot Arrived: ${arrivedName}`,
+          wasPlanet ? 'In orbital approach — press [L] or ask Luna to Land.' : 'Destination reached.',
+          'success'
+        );
+        this.emitHud();
+        return;
+      }
+    } else {
+      const dir = _v3.copy(toDest).divideScalar(dist);
+      const upRef = Math.abs(dir.y) > 0.92 ? _altUp : _worldUp;
+      _mat4.lookAt(this.shipPos, standoffPos, upRef);
+      _q1.setFromRotationMatrix(_mat4);
+      this.shipQuat.slerp(_q1, 1 - Math.exp(-3.4 * dt));
+
+      const forward = _v4.set(0, 0, -1).applyQuaternion(this.shipQuat);
+      const engineTier = this.equipment.ship_engine;
+      const outsideShip = this.mode === 'eva';
+      const cruiseMax = outsideShip
+        ? 14
+        : (115 + engineTier * 55) * (dist > 340 ? 1.65 : 1.0);
+      const align = Math.max(0.18, forward.dot(dir));
+      const desiredSpeed =
+        Math.min(cruiseMax, Math.max(outsideShip ? 8 : 15, dist * 0.72)) * align;
+
+      const desiredVel = _v3.multiplyScalar(desiredSpeed);
+      this.shipVel.lerp(desiredVel, 1 - Math.exp(-2.8 * dt));
+    }
+
+    this.shipPos.addScaledVector(this.shipVel, dt);
+    this.syncActiveSectors(false);
+
+    // Gentle obstacle clearance under autopilot
+    for (const ast of this.asteroids) {
+      if (ast.hp <= 0 || !ast.mesh.visible) continue;
+      const dAst = this.shipPos.distanceTo(ast.mesh.position);
+      const minD = ast.radius + 4.2;
+      if (dAst < minD) {
+        const push = _v4.subVectors(this.shipPos, ast.mesh.position).normalize();
+        this.shipPos.copy(ast.mesh.position).addScaledVector(push, minD + 0.5);
+      }
+    }
+    for (const pRef of this.planetMeshes) {
+      const dP = this.shipPos.distanceTo(pRef.group.position);
+      const minD = pRef.data.radius + 10;
+      if (dP < minD) {
+        const push = _v4.subVectors(this.shipPos, pRef.group.position).normalize();
+        this.shipPos.copy(pRef.group.position).addScaledVector(push, minD);
+      }
+    }
+
+    const speedRatio = Math.min(1.6, this.shipVel.length() / 90);
+    const flameScale = 0.35 + speedRatio * 0.85 + Math.sin(this.simTime * 28) * 0.08;
+    this.shipExterior.thrusterLeft.scale.set(1, 1, flameScale);
+    this.shipExterior.thrusterRight.scale.set(1, 1, flameScale);
+    this.shipExterior.thrusterGlowLeft.intensity = 1.4 + speedRatio * 2.5;
+
+    if (this.mode === 'pilot') {
+      const targetFov = speedRatio > 1.2 ? 82 : 72;
+      this.camera.fov = THREE.MathUtils.damp(this.camera.fov, targetFov, 5, dt);
+      this.camera.updateProjectionMatrix();
+    }
+  }
+
   private updatePilotPhysics(dt: number) {
+    if (this.autopilotActive) {
+      if (
+        this.keys['KeyW'] ||
+        this.keys['KeyS'] ||
+        this.keys['KeyX'] ||
+        this.keys['KeyB']
+      ) {
+        this.disengageAutopilot(true);
+      } else {
+        this.updateAutopilot(dt);
+        return;
+      }
+    }
+
     const sensitivity = 0.0022;
     if (this.mouseDeltaX !== 0 || this.mouseDeltaY !== 0) {
       this.shipAngVel.y -= this.mouseDeltaX * sensitivity;
@@ -1688,6 +3168,10 @@ export class SpaceExplorerEngine {
     if (this.keys['KeyW']) {
       this.shipVel.addScaledVector(forward, baseAccel * boostMult * dt);
       thrustLevel = boosting ? 1.8 : 1.0;
+      this.tutorialFlightTimer += dt;
+      if (this.tutorialFlightTimer >= 1.2) {
+        this.advanceTutorialStep(0);
+      }
     }
     if (this.keys['KeyS']) {
       this.shipVel.addScaledVector(forward, -baseAccel * 0.7 * dt);
@@ -1729,10 +3213,11 @@ export class SpaceExplorerEngine {
     this.shipExterior.thrusterRight.scale.set(1, 1, flameScale);
     this.shipExterior.thrusterGlowLeft.intensity = 1.2 + thrustLevel * 3.0;
 
+    const shipColRadius = 3.4 * this.getShipScaleFactor();
     for (const ast of this.asteroids) {
       if (ast.hp <= 0 || !ast.mesh.visible) continue;
       const dist = this.shipPos.distanceTo(ast.mesh.position);
-      const minD = ast.radius + 3.4;
+      const minD = ast.radius + shipColRadius;
       if (dist < minD) {
         const push = _v4.subVectors(this.shipPos, ast.mesh.position).normalize();
         this.shipPos.copy(ast.mesh.position).addScaledVector(push, minD + 0.5);
@@ -1742,14 +3227,18 @@ export class SpaceExplorerEngine {
           const dmg = Math.min(22, (speed - 18) * 0.45);
           this.shipHull = Math.max(5, this.shipHull - dmg);
           soundEngine.playImpact();
-          this.showToast('Hull Impact!', `Spaceship Hull at ${Math.round(this.shipHull)}%. Use Repair Tool to fix.`, 'warning');
+          this.showToast(
+            'Hull Impact!',
+            `Spaceship Hull at ${Math.round((this.shipHull / this.maxShipHull) * 100)}%. Use Repair Tool to fix.`,
+            'warning'
+          );
         }
       }
     }
 
     for (const pRef of this.planetMeshes) {
       const dist = this.shipPos.distanceTo(pRef.group.position);
-      const minD = pRef.data.radius + 6.5;
+      const minD = pRef.data.radius + 6.5 * this.getShipScaleFactor();
       if (dist < minD) {
         const push = _v4.subVectors(this.shipPos, pRef.group.position).normalize();
         this.shipPos.copy(pRef.group.position).addScaledVector(push, minD);
@@ -1766,7 +3255,7 @@ export class SpaceExplorerEngine {
       Math.PI * 0.44
     );
 
-    const moveSpeed = 4.6;
+    const moveSpeed = 4.8;
     const forward = new THREE.Vector3(-Math.sin(this.interiorYaw), 0, -Math.cos(this.interiorYaw));
     const right = new THREE.Vector3(Math.cos(this.interiorYaw), 0, -Math.sin(this.interiorYaw));
 
@@ -1775,9 +3264,14 @@ export class SpaceExplorerEngine {
     if (this.keys['KeyA']) this.interiorPos.addScaledVector(right, -moveSpeed * dt);
     if (this.keys['KeyD']) this.interiorPos.addScaledVector(right, moveSpeed * dt);
 
-    this.interiorPos.x = THREE.MathUtils.clamp(this.interiorPos.x, -1.7, 1.7);
-    this.interiorPos.z = THREE.MathUtils.clamp(this.interiorPos.z, -3.5, 5.0);
+    const intS = this.getInteriorScale();
+    this.interiorPos.x = THREE.MathUtils.clamp(this.interiorPos.x, -1.7 * intS.x, 1.7 * intS.x);
+    this.interiorPos.z = THREE.MathUtils.clamp(this.interiorPos.z, -3.5 * intS.z, 5.0 * intS.z);
     this.interiorPos.y = 0.65;
+
+    if (this.autopilotActive) {
+      this.updateAutopilot(dt);
+    }
     // Suit O2, Jetpack Fuel, and Integrity NO LONGER replenish automatically!
     // The player must click "Refill Suit" or activate the Suit Recharge Station.
   }
@@ -1932,7 +3426,21 @@ export class SpaceExplorerEngine {
     this.activeSurface.clampCaveBounds(this.evaPos);
 
     const groundY = this.activeSurface.heightAt(this.evaPos.x, this.evaPos.z, this.evaPos.y);
-    if (this.evaPos.y <= groundY + 1.65) {
+    const waterY = this.activeSurface.waterLevel;
+    const inDeepWater =
+      waterY !== null && !this.isUnderground && groundY < waterY - 0.55;
+
+    if (inDeepWater && waterY !== null) {
+      // Wading & floating buoyancy so explorer stays chest-high above the water surface
+      const swimFloor = waterY + 1.05;
+      if (this.evaPos.y <= swimFloor) {
+        this.evaPos.y = swimFloor;
+        if (this.evaVel.y < 0) this.evaVel.y = 0;
+        this.onGround = true;
+      } else {
+        this.onGround = false;
+      }
+    } else if (this.evaPos.y <= groundY + 1.65) {
       this.evaPos.y = groundY + 1.65;
       if (this.evaVel.y < 0) this.evaVel.y = 0;
       this.onGround = true;
@@ -1951,38 +3459,656 @@ export class SpaceExplorerEngine {
       }
       this.headlamp.intensity = 3.2;
       if (!wasUnderground) {
+        this.advanceTutorialStep(5);
         this.showToast('Entered Underground Mine', 'Use Extractor or Mining Laser on glowing mineral veins.', 'info');
       }
     } else {
       this.headlamp.intensity = 0;
     }
 
-    // Biome Hazard & Oxygen check
+    // Biome Hazard check (Planets have breathable atmosphere and do NOT consume oxygen!)
     const cfg = BIOME_CONFIG[this.landedPlanet.biome];
     const suitTier = this.equipment.advanced_suit;
-    let o2Drain = 0.85;
     this.hazardWarning = null;
 
     if (cfg.hazardLevel > 0) {
       if (suitTier < cfg.hazardLevel) {
         this.hazardWarning = `${cfg.hazardLabel} — Craft Advanced Space Suit!`;
-        o2Drain = 2.4 * cfg.hazardLevel;
-        this.suitHealth = Math.max(0, this.suitHealth - 2.8 * cfg.hazardLevel * dt);
+        this.suitHealth = Math.max(0, this.suitHealth - 2.6 * cfg.hazardLevel * dt);
       } else {
         this.hazardWarning = `${cfg.hazardLabel} (Shielded by Suit Tier ${suitTier})`;
       }
     }
 
-    this.oxygen = Math.max(0, this.oxygen - o2Drain * dt);
-    if (this.oxygen <= 0) {
-      this.suitHealth = Math.max(0, this.suitHealth - 5.0 * dt);
-    }
+    this.updatePlanetAnimals(dt);
+    this.updatePlanetFish(dt);
+
     if (this.suitHealth <= 0) {
       this.suitHealth = 50;
-      this.oxygen = this.getMaxOxygen() * 0.25;
+      this.hunger = Math.max(25, this.hunger);
       this.boardShipInterior();
-      this.showToast('Emergency Suit Recall', 'Returned to ship. Click Refill Suit to restore O2!', 'warning');
+      this.showToast('Emergency Suit Recall', 'Returned to ship safely.', 'warning');
     }
+  }
+
+  private initMeteorPool() {
+    const meteorRockMat = new THREE.MeshStandardMaterial({
+      color: 0x57534e,
+      emissive: 0xea580c,
+      emissiveIntensity: 0.65,
+      roughness: 0.78,
+      metalness: 0.2,
+    });
+    const trailMat = new THREE.MeshBasicMaterial({
+      color: 0xfb923c,
+      transparent: true,
+      opacity: 0.55,
+      depthWrite: false,
+    });
+    const rockGeo = new THREE.DodecahedronGeometry(1, 0);
+    const trailGeo = new THREE.ConeGeometry(0.95, 11, 8);
+    trailGeo.rotateX(Math.PI / 2);
+    trailGeo.translate(0, 0, -5.5);
+
+    const rewards: MaterialId[] = ['iron', 'copper', 'titanium', 'crystal'];
+    for (let i = 0; i < 8; i++) {
+      const mGroup = new THREE.Group();
+      const radius = 1.6 + (i % 4) * 0.7;
+      const rockMesh = new THREE.Mesh(rockGeo, meteorRockMat);
+      rockMesh.scale.setScalar(radius);
+      mGroup.add(rockMesh);
+
+      const trailMesh = new THREE.Mesh(trailGeo, trailMat);
+      trailMesh.scale.set(radius * 0.85, radius * 0.85, 1 + radius * 0.4);
+      mGroup.add(trailMesh);
+
+      const maxHp = 24 + (i % 3) * 6;
+      const meteor: SpaceMeteor = {
+        group: mGroup,
+        rockMesh,
+        trailMesh,
+        velocity: new THREE.Vector3(),
+        radius,
+        hp: maxHp,
+        maxHp,
+        reward: rewards[i % rewards.length],
+        rotSpeed: new THREE.Vector3(1.2 + (i % 3) * 0.7, 1.5, 0.9),
+      };
+      this.resetMeteor(meteor, true);
+      this.spaceGroup.add(mGroup);
+      this.meteors.push(meteor);
+    }
+  }
+
+  private resetMeteor(m: SpaceMeteor, staggerDistance = false) {
+    m.hp = m.maxHp;
+    const theta = Math.random() * Math.PI * 2;
+    const phi = Math.acos(2 * Math.random() - 1);
+    const dist = staggerDistance ? 180 + Math.random() * 250 : 230 + Math.random() * 190;
+
+    const spawnOffset = new THREE.Vector3(
+      dist * Math.sin(phi) * Math.cos(theta),
+      dist * Math.sin(phi) * Math.sin(theta) * 0.55,
+      dist * Math.cos(phi)
+    );
+    m.group.position.copy(this.shipPos).add(spawnOffset);
+
+    // Only ~25% of meteors cross near the ship; most streak freely across surrounding space
+    const nearShipPass = Math.random() < 0.25;
+    const spreadXZ = nearShipPass ? 56 : 340;
+    const spreadY = nearShipPass ? 32 : 180;
+    const corridorAim = new THREE.Vector3(
+      (Math.random() - 0.5) * spreadXZ,
+      (Math.random() - 0.5) * spreadY,
+      (Math.random() - 0.5) * spreadXZ
+    );
+    const targetPos = _v1.copy(this.shipPos).add(corridorAim);
+    const speed = 34 + Math.random() * 34;
+    m.velocity.subVectors(targetPos, m.group.position).normalize().multiplyScalar(speed);
+
+    const lookAhead = _v2.copy(m.group.position).add(m.velocity);
+    m.trailMesh.lookAt(lookAhead);
+  }
+
+  private updateMeteors(dt: number) {
+    if (this.meteorImpactCooldown > 0) {
+      this.meteorImpactCooldown = Math.max(0, this.meteorImpactCooldown - dt);
+    }
+
+    const inSpace = !this.landedPlanet;
+    const shipRadius = 3.5 * this.getShipScaleFactor();
+
+    for (const m of this.meteors) {
+      m.group.visible = inSpace && m.hp > 0;
+      if (!inSpace || m.hp <= 0) continue;
+
+      m.group.position.addScaledVector(m.velocity, dt);
+      m.rockMesh.rotation.x += m.rotSpeed.x * dt;
+      m.rockMesh.rotation.y += m.rotSpeed.y * dt;
+
+      const distToShip = m.group.position.distanceTo(this.shipPos);
+      if (distToShip > 450) {
+        this.resetMeteor(m, false);
+        continue;
+      }
+
+      if (this.started && this.meteorImpactCooldown <= 0 && distToShip < m.radius + shipRadius) {
+        const dmg = 14 + Math.round(m.radius * 3.5);
+        this.shipHull = Math.max(5, this.shipHull - dmg);
+        this.meteorImpactCooldown = 1.1;
+        this.shipVel.addScaledVector(_v1.copy(m.velocity).normalize(), 6);
+        soundEngine.playImpact();
+        const hullPct = Math.round((this.shipHull / this.maxShipHull) * 100);
+        this.showToast(
+          `Meteor Impact! (-${dmg} Hull)`,
+          `Ship Hull at ${hullPct}% — Repair hull with Repair Tool [4].`,
+          'warning'
+        );
+        this.resetMeteor(m, false);
+        this.saveProgress();
+        continue;
+      }
+
+      if (this.started && this.mode === 'eva') {
+        const distToEva = m.group.position.distanceTo(this.evaPos);
+        if (distToEva < m.radius + 1.25) {
+          this.suitHealth = Math.max(5, this.suitHealth - 18);
+          this.evaVel.addScaledVector(_v1.copy(m.velocity).normalize(), 12);
+          soundEngine.playImpact();
+          this.showToast('Struck by Micrometeor!', 'Suit Integrity damaged.', 'warning');
+          this.resetMeteor(m, false);
+        }
+      }
+    }
+  }
+
+  private updateHunger(dt: number) {
+    if (!this.started || this.paused || this.activeModal !== 'none') return;
+
+    const sprinting = (this.keys['ShiftLeft'] || this.keys['ShiftRight']) && (this.mode === 'planet' || this.mode === 'eva');
+    const drainRate =
+      this.mode === 'interior' || this.mode === 'pilot'
+        ? 0.14
+        : sprinting
+        ? 0.55
+        : 0.34;
+
+    this.hunger = Math.max(0, this.hunger - drainRate * dt);
+    if (this.hunger <= 0) {
+      if (!this.starvationNotified) {
+        this.starvationNotified = true;
+        this.showToast(
+          'Starving!',
+          this.food > 0
+            ? 'Press [H] to eat a Food Ration!'
+            : 'Harvest Starberry Bushes or hunt wildlife on planets!',
+          'warning'
+        );
+      }
+      this.suitHealth = Math.max(0, this.suitHealth - 1.9 * dt);
+      if (this.suitHealth <= 0 && (this.mode === 'eva' || this.mode === 'planet')) {
+        this.suitHealth = 45;
+        this.hunger = 25;
+        this.boardShipInterior();
+        this.showToast('Emergency Hunger Recall', 'Returned to ship. Eat Food [H]!', 'warning');
+      }
+    }
+  }
+
+  private updatePlanetAnimals(dt: number) {
+    if (!this.activeSurface || !this.landedPlanet) return;
+
+    const surface = this.activeSurface;
+    const biome = this.landedPlanet.biome;
+
+    for (const animal of surface.animals) {
+      if (animal.hp <= 0) {
+        animal.group.visible = false;
+        continue;
+      }
+      if (animal.attackCooldown > 0) {
+        animal.attackCooldown = Math.max(0, animal.attackCooldown - dt);
+      }
+
+      const pos = animal.group.position;
+      let moveX = 0;
+      let moveZ = 0;
+      let moveSpeed = 0;
+
+      if (animal.kind === 'wolf' && animal.tamed) {
+        // Loyal Tamed Wolf: defend player from nearby bears, otherwise follow player!
+        let targetBear: PlanetAnimalRef | null = null;
+        let bestBearDist = 24;
+        for (const other of surface.animals) {
+          if (other.hp > 0 && other.kind === 'bear') {
+            const dPlayer = other.group.position.distanceTo(this.evaPos);
+            const dWolf = other.group.position.distanceTo(pos);
+            if (dPlayer < 22 || dWolf < 16) {
+              if (dWolf < bestBearDist) {
+                bestBearDist = dWolf;
+                targetBear = other;
+              }
+            }
+          }
+        }
+
+        if (targetBear) {
+          const toBear = _v1.subVectors(targetBear.group.position, pos);
+          const dist = Math.hypot(toBear.x, toBear.z);
+          if (dist > 2.2) {
+            moveX = toBear.x / dist;
+            moveZ = toBear.z / dist;
+            moveSpeed = 11.4;
+          } else if (animal.attackCooldown <= 0) {
+            animal.attackCooldown = 0.72;
+            targetBear.hp -= 18;
+            soundEngine.playImpact();
+            if (targetBear.hp <= 0) {
+              targetBear.group.visible = false;
+              this.food += targetBear.foodDrop;
+              soundEngine.playPickup(false);
+              this.showToast(
+                `Tamed Wolf defeated ${targetBear.name}!`,
+                `Gained +${targetBear.foodDrop} Food.`,
+                'success'
+              );
+              this.saveProgress();
+            }
+          }
+        } else {
+          const toPlayer = _v1.subVectors(this.evaPos, pos);
+          const dist = Math.hypot(toPlayer.x, toPlayer.z);
+          if (dist > 5.0) {
+            moveX = toPlayer.x / dist;
+            moveZ = toPlayer.z / dist;
+            moveSpeed = dist > 11 ? 10.8 : 6.4;
+          }
+        }
+      } else if (animal.kind === 'bear') {
+        const toPlayer = _v1.subVectors(this.evaPos, pos);
+        const dist = Math.hypot(toPlayer.x, toPlayer.z);
+        const aggroRange = animal.provoked ? 44 : 26;
+        if (dist < aggroRange && !this.isUnderground) {
+          if (dist > 2.6) {
+            moveX = toPlayer.x / dist;
+            moveZ = toPlayer.z / dist;
+            moveSpeed = 8.4;
+          } else if (animal.attackCooldown <= 0) {
+            animal.attackCooldown = 1.35;
+            this.suitHealth = Math.max(0, this.suitHealth - 12);
+            this.evaVel.x += (toPlayer.x / Math.max(0.5, dist)) * 8;
+            this.evaVel.z += (toPlayer.z / Math.max(0.5, dist)) * 8;
+            soundEngine.playImpact();
+            this.showToast(
+              `${animal.name} Attacked! (-12 Suit)`,
+              'Tame Wolves [E] to guard you or fend it off with Mining Laser!',
+              'warning'
+            );
+          }
+        } else {
+          animal.wanderTimer -= dt;
+          if (animal.wanderTimer <= 0) {
+            animal.wanderTimer = 2.5 + Math.random() * 3.5;
+            animal.wanderAngle += (Math.random() - 0.5) * 2.2;
+          }
+          moveX = Math.sin(animal.wanderAngle);
+          moveZ = Math.cos(animal.wanderAngle);
+          moveSpeed = 2.6;
+        }
+      } else if (animal.kind === 'deer') {
+        // Space Stags are neutral: calm around explorers and never attack, only fleeing briefly if struck
+        if (animal.fleeTimer && animal.fleeTimer > 0) {
+          animal.fleeTimer = Math.max(0, animal.fleeTimer - dt);
+          const away = _v1.subVectors(pos, this.evaPos);
+          const dist = Math.hypot(away.x, away.z);
+          if (dist > 0.1) {
+            moveX = away.x / dist;
+            moveZ = away.z / dist;
+            moveSpeed = 8.6;
+          }
+        } else {
+          animal.wanderTimer -= dt;
+          if (animal.wanderTimer <= 0) {
+            animal.wanderTimer = 2.4 + Math.random() * 3.2;
+            animal.wanderAngle += (Math.random() - 0.5) * 2.0;
+          }
+          moveX = Math.sin(animal.wanderAngle);
+          moveZ = Math.cos(animal.wanderAngle);
+          moveSpeed = 2.5;
+        }
+      } else if (animal.kind === 'wolf' && animal.hostile && !animal.tamed) {
+        // Provoked Wild Wolf retaliates against the player!
+        const toPlayer = _v1.subVectors(this.evaPos, pos);
+        const dist = Math.hypot(toPlayer.x, toPlayer.z);
+        if (dist < 38 && !this.isUnderground) {
+          if (dist > 2.25) {
+            moveX = toPlayer.x / dist;
+            moveZ = toPlayer.z / dist;
+            moveSpeed = 9.4;
+          } else if (animal.attackCooldown <= 0) {
+            animal.attackCooldown = 1.1;
+            this.suitHealth = Math.max(0, this.suitHealth - 9);
+            this.evaVel.x += (toPlayer.x / Math.max(0.5, dist)) * 6;
+            this.evaVel.z += (toPlayer.z / Math.max(0.5, dist)) * 6;
+            soundEngine.playImpact();
+            this.showToast(
+              `${animal.name} Bit You! (-9 Suit)`,
+              'Wild wolves attack back when provoked!',
+              'warning'
+            );
+          }
+        } else {
+          animal.wanderTimer -= dt;
+          if (animal.wanderTimer <= 0) {
+            animal.wanderTimer = 2.2 + Math.random() * 3.0;
+            animal.wanderAngle += (Math.random() - 0.5) * 2.4;
+          }
+          moveX = Math.sin(animal.wanderAngle);
+          moveZ = Math.cos(animal.wanderAngle);
+          moveSpeed = 3.2;
+        }
+      } else {
+        // Calm Wild Wolf & Boar gentle wandering
+        animal.wanderTimer -= dt;
+        if (animal.wanderTimer <= 0) {
+          animal.wanderTimer = 2.2 + Math.random() * 3.2;
+          animal.wanderAngle += (Math.random() - 0.5) * 2.4;
+          if (pos.distanceTo(animal.homePos) > 28) {
+            animal.wanderAngle = Math.atan2(animal.homePos.x - pos.x, animal.homePos.z - pos.z);
+          }
+        }
+        moveX = Math.sin(animal.wanderAngle);
+        moveZ = Math.cos(animal.wanderAngle);
+        moveSpeed = 3.0;
+      }
+
+      if (moveSpeed > 0.05) {
+        const nextX = THREE.MathUtils.clamp(pos.x + moveX * moveSpeed * dt, -165, 165);
+        const nextZ = THREE.MathUtils.clamp(pos.z + moveZ * moveSpeed * dt, -165, 165);
+        const nextY = surface.heightAt(nextX, nextZ, pos.y + 1.5);
+        if (!(biome === 'ocean' && nextY < -0.6)) {
+          pos.set(nextX, nextY, nextZ);
+        } else {
+          animal.wanderAngle += Math.PI * 0.75;
+        }
+
+        const targetYaw = Math.atan2(moveX, moveZ);
+        let diff = targetYaw - animal.group.rotation.y;
+        while (diff > Math.PI) diff -= Math.PI * 2;
+        while (diff < -Math.PI) diff += Math.PI * 2;
+        animal.group.rotation.y += diff * Math.min(1, 8 * dt);
+
+        animal.walkPhase += moveSpeed * 1.4 * dt;
+        const swing = Math.sin(animal.walkPhase) * 0.45;
+        if (animal.legs.length >= 4) {
+          animal.legs[0].rotation.x = swing;
+          animal.legs[1].rotation.x = -swing;
+          animal.legs[2].rotation.x = -swing;
+          animal.legs[3].rotation.x = swing;
+        }
+      } else {
+        for (const leg of animal.legs) {
+          leg.rotation.x *= Math.exp(-8 * dt);
+        }
+      }
+
+      if (animal.tail) {
+        animal.tail.rotation.z = Math.sin(this.simTime * (animal.tamed ? 10 : 3)) * (animal.tamed ? 0.4 : 0.14);
+      }
+    }
+  }
+
+  private resetFishing() {
+    this.fishingState = 'idle';
+    this.fishingBiteTimer = 0;
+    this.fishingWindowTimer = 0;
+    this.targetFish = null;
+    if (this.fishingBobber) this.fishingBobber.visible = false;
+    if (this.fishingLine) this.fishingLine.visible = false;
+  }
+
+  private reelInFishCatch() {
+    const fish = this.targetFish;
+    const fallback = FISH_SPECIES[Math.floor(Math.random() * FISH_SPECIES.length)];
+    const species = fish ? fish.species : fallback.species;
+    const foodGain = fish ? fish.foodValue : fallback.foodValue;
+    const crGain = (fish ? fish.creditValue : fallback.creditValue) + (this.equipment.fishing_rod >= 2 ? 15 : 0);
+    const rareBonus = fish?.rareBonus ?? (this.equipment.fishing_rod >= 2 && Math.random() < 0.35 ? 'crystal' : undefined);
+
+    if (fish) {
+      fish.caught = true;
+      fish.group.visible = false;
+      fish.respawnTimer = 14 + Math.random() * 10;
+    }
+
+    this.fishCount += 1;
+    this.food += foodGain;
+    this.credits += crGain;
+    if (rareBonus) {
+      this.addMaterialToSuit(rareBonus, 1);
+    }
+
+    soundEngine.playDiscovery();
+    this.showToast(
+      `Caught ${species}!`,
+      `+1 Fish · +${foodGain} Food · +${crGain} CR${rareBonus ? ` · +1 ${MATERIALS[rareBonus].shortName}` : ''}`,
+      rareBonus ? 'rare' : 'success'
+    );
+    this.resetFishing();
+    this.saveProgress();
+    this.emitHud();
+  }
+
+  private updatePlanetFish(dt: number) {
+    if (!this.activeSurface || this.activeSurface.fish.length === 0) return;
+    const surface = this.activeSurface;
+    const waterY = surface.waterLevel;
+    if (waterY === null) return;
+
+    let anyFishNearBobber = false;
+
+    for (const fish of surface.fish) {
+      if (fish.caught) {
+        fish.respawnTimer -= dt;
+        if (fish.respawnTimer <= 0) {
+          fish.caught = false;
+          fish.group.position.copy(fish.homePos);
+          fish.group.visible = true;
+        }
+        continue;
+      }
+
+      let moveX = Math.sin(fish.swimAngle);
+      let moveZ = Math.cos(fish.swimAngle);
+      let speed = fish.swimSpeed;
+
+      const distToBobber =
+        this.fishingState !== 'idle' && this.fishingBobber.visible
+          ? Math.hypot(
+              this.fishingBobber.position.x - fish.group.position.x,
+              this.fishingBobber.position.z - fish.group.position.z
+            )
+          : Infinity;
+
+      if (distToBobber < 15) {
+        const dx = this.fishingBobber.position.x - fish.group.position.x;
+        const dz = this.fishingBobber.position.z - fish.group.position.z;
+        if (distToBobber > 1.0) {
+          moveX = dx / distToBobber;
+          moveZ = dz / distToBobber;
+          fish.swimAngle = Math.atan2(moveX, moveZ);
+          speed = fish.swimSpeed * 1.45;
+        } else {
+          anyFishNearBobber = true;
+          speed = 0.5;
+        }
+      } else {
+        fish.swimTimer -= dt;
+        if (fish.swimTimer <= 0) {
+          fish.swimTimer = 1.6 + Math.random() * 2.6;
+          fish.swimAngle += (Math.random() - 0.5) * 1.9;
+          if (fish.group.position.distanceTo(fish.homePos) > 22) {
+            fish.swimAngle = Math.atan2(
+              fish.homePos.x - fish.group.position.x,
+              fish.homePos.z - fish.group.position.z
+            );
+          }
+        }
+        moveX = Math.sin(fish.swimAngle);
+        moveZ = Math.cos(fish.swimAngle);
+      }
+
+      const nextX = THREE.MathUtils.clamp(fish.group.position.x + moveX * speed * dt, -162, 162);
+      const nextZ = THREE.MathUtils.clamp(fish.group.position.z + moveZ * speed * dt, -162, 162);
+      const bedY = surface.heightAt(nextX, nextZ, waterY);
+      if (bedY < waterY - 0.45) {
+        const swimY = Math.max(bedY + 0.32, waterY - 0.55 + Math.sin(this.simTime * 2.2 + fish.swimPhase) * 0.14);
+        fish.group.position.set(nextX, swimY, nextZ);
+      } else {
+        fish.swimAngle += Math.PI * 0.78;
+      }
+
+      let diff = fish.swimAngle - fish.group.rotation.y;
+      while (diff > Math.PI) diff -= Math.PI * 2;
+      while (diff < -Math.PI) diff += Math.PI * 2;
+      fish.group.rotation.y += diff * Math.min(1, 6 * dt);
+      fish.tail.rotation.y = Math.sin(this.simTime * 11 + fish.swimPhase) * 0.45;
+    }
+
+    if (this.fishingState !== 'idle') {
+      if (
+        this.mode !== 'planet' ||
+        this.activeTool !== 'fishing_rod' ||
+        this.evaPos.distanceTo(this.fishingBobber.position) > 46
+      ) {
+        this.resetFishing();
+        this.emitHud();
+        return;
+      }
+
+      if (this.fishingState === 'waiting') {
+        this.fishingBobber.position.y = waterY + Math.sin(this.simTime * 4.5) * 0.05;
+        this.fishingBiteTimer -= dt * (anyFishNearBobber ? 1.7 : 1.0);
+        if (this.fishingBiteTimer <= 0) {
+          let bestFish: PlanetFishRef | null = null;
+          let bestDist = 14;
+          for (const f of surface.fish) {
+            if (f.caught) continue;
+            const d = Math.hypot(
+              f.group.position.x - this.fishingBobber.position.x,
+              f.group.position.z - this.fishingBobber.position.z
+            );
+            if (d < bestDist) {
+              bestDist = d;
+              bestFish = f;
+            }
+          }
+          this.targetFish = bestFish;
+          this.fishingState = 'biting';
+          this.fishingWindowTimer = 3.2;
+          soundEngine.playBiteAlert();
+          this.showToast('Fish Biting!', 'Left-Click right now to reel in your catch!', 'success');
+          this.emitHud();
+        }
+      } else if (this.fishingState === 'biting') {
+        this.fishingBobber.position.y = waterY - 0.18 + Math.sin(this.simTime * 24) * 0.12;
+        this.fishingWindowTimer -= dt;
+        if (this.fishingWindowTimer <= 0) {
+          this.resetFishing();
+          this.showToast('Fish Got Away!', 'Cast again and Left-Click quickly when the bobber plunges.', 'warning');
+          this.emitHud();
+        }
+      }
+    }
+  }
+
+  public buyShopItem(itemId: ShopItem['id']): boolean {
+    const item = SHOP_ITEMS.find((i) => i.id === itemId);
+    if (!item) return false;
+
+    if (itemId === 'fishing_rod' && this.equipment.fishing_rod >= 1) {
+      this.showToast('Already Owned', 'You already own the Deepwater Fishing Rod!', 'info');
+      return false;
+    }
+    if (itemId === 'pro_fishing_rod') {
+      if (this.equipment.fishing_rod === 0) {
+        this.showToast('Buy Basic Rod First', 'Purchase the Deepwater Fishing Rod before upgrading to Tier 2.', 'warning');
+        return false;
+      }
+      if (this.equipment.fishing_rod >= 2) {
+        this.showToast('Max Tier Owned', 'Quantum Angler Rod is already equipped!', 'info');
+        return false;
+      }
+    }
+    if (this.credits < item.price) {
+      this.showToast('Not Enough Credits', `Need ${item.price} CR (you have ${this.credits} CR).`, 'warning');
+      return false;
+    }
+
+    this.credits -= item.price;
+    if (itemId === 'fishing_rod') {
+      this.equipment.fishing_rod = 1;
+      this.setActiveTool('fishing_rod');
+    } else if (itemId === 'pro_fishing_rod') {
+      this.equipment.fishing_rod = 2;
+      this.setActiveTool('fishing_rod');
+    } else if (itemId === 'food_pack') {
+      this.food += 3;
+    } else if (itemId === 'hull_patch') {
+      this.shipHull = Math.min(this.maxShipHull, this.shipHull + 45);
+    }
+
+    soundEngine.playDiscovery();
+    this.showToast(`Purchased ${item.name}`, `Remaining balance: ${this.credits} CR.`, 'success');
+    this.saveProgress();
+    this.emitHud();
+    return true;
+  }
+
+  public sellAllFish(): number {
+    if (this.fishCount <= 0) {
+      this.showToast('No Fish to Sell', 'Catch fish from water lagoons first using your Fishing Rod!', 'info');
+      return 0;
+    }
+    const sold = this.fishCount;
+    const earned = sold * FISH_SELL_PRICE;
+    this.fishCount = 0;
+    this.credits += earned;
+    soundEngine.playPickup(true);
+    this.showToast(
+      `Sold ${sold} Fish for +${earned} CR!`,
+      `New balance: ${this.credits} CR.`,
+      'success'
+    );
+    this.saveProgress();
+    this.emitHud();
+    return earned;
+  }
+
+  public sellMaterial(mat: MaterialId, amount = 1): boolean {
+    const inSuit = this.suitInventory[mat] ?? 0;
+    const inShip = this.shipStorage[mat] ?? 0;
+    if (inSuit + inShip < amount) return false;
+
+    let rem = amount;
+    const takeSuit = Math.min(inSuit, rem);
+    this.suitInventory[mat] -= takeSuit;
+    rem -= takeSuit;
+    if (rem > 0) {
+      this.shipStorage[mat] -= rem;
+    }
+
+    const earned = MATERIAL_SELL_PRICES[mat] * amount;
+    this.credits += earned;
+    soundEngine.playPickup(false);
+    this.showToast(
+      `Sold ${amount} ${MATERIALS[mat].shortName} (+${earned} CR)`,
+      `Balance: ${this.credits} CR.`,
+      'success'
+    );
+    this.saveProgress();
+    this.emitHud();
+    return true;
   }
 
   private updateCameraAndActors(dt: number) {
@@ -1991,15 +4117,18 @@ export class SpaceExplorerEngine {
     this.shipInterior.group.position.copy(this.shipPos);
     this.shipInterior.group.quaternion.copy(this.shipQuat);
 
+    const extScale = this.getShipScaleFactor();
+    const intS = this.getInteriorScale();
+
     if (this.mode === 'pilot') {
       if (this.cameraMode === 'first') {
-        _v1.set(0, 0.72, -2.9).applyQuaternion(this.shipQuat).add(this.shipPos);
+        _v1.set(0, 0.72 * intS.y, -2.9 * intS.z).applyQuaternion(this.shipQuat).add(this.shipPos);
         this.camera.position.copy(_v1);
         this.camera.quaternion.copy(this.shipQuat);
       } else {
-        _v1.set(0, 4.6, 15.5).applyQuaternion(this.shipQuat).add(this.shipPos);
+        _v1.set(0, 4.6 * extScale, 15.5 * extScale).applyQuaternion(this.shipQuat).add(this.shipPos);
         this.camera.position.lerp(_v1, 1 - Math.exp(-10 * dt));
-        _v2.set(0, 0.8, -14).applyQuaternion(this.shipQuat).add(this.shipPos);
+        _v2.set(0, 0.8 * extScale, -14 * extScale).applyQuaternion(this.shipQuat).add(this.shipPos);
         this.camera.lookAt(_v2);
       }
     } else if (this.mode === 'interior') {
@@ -2058,6 +4187,35 @@ export class SpaceExplorerEngine {
     this.shipInterior.holoEmitter.rotation.y += 1.4 * dt;
     this.shipInterior.holoEmitter.rotation.x += 0.7 * dt;
 
+    if (this.shipInterior.group.visible && this.interiorWolves.length > 0) {
+      const intS = this.getInteriorScale();
+      for (let i = 0; i < this.interiorWolves.length; i++) {
+        const w = this.interiorWolves[i];
+        const phase = this.simTime * 1.4 + i * 1.7;
+        w.group.position.x = w.homePos.x + Math.sin(phase * 0.65) * 0.18;
+        w.group.position.z = w.homePos.z + Math.cos(phase * 0.55) * 0.22;
+        if (this.mode === 'interior') {
+          const dx = this.interiorPos.x / intS.x - w.group.position.x;
+          const dz = this.interiorPos.z / intS.z - w.group.position.z;
+          const targetYaw = Math.atan2(dx, dz);
+          let diff = targetYaw - w.group.rotation.y;
+          while (diff > Math.PI) diff -= Math.PI * 2;
+          while (diff < -Math.PI) diff += Math.PI * 2;
+          w.group.rotation.y += diff * Math.min(1, 3.5 * dt);
+        }
+        const legSwing = Math.sin(phase * 2.2) * 0.14;
+        if (w.legs.length >= 4) {
+          w.legs[0].rotation.x = legSwing;
+          w.legs[1].rotation.x = -legSwing;
+          w.legs[2].rotation.x = -legSwing;
+          w.legs[3].rotation.x = legSwing;
+        }
+        if (w.tail) {
+          w.tail.rotation.z = Math.sin(this.simTime * 8.5 + i) * 0.38;
+        }
+      }
+    }
+
     if (!this.landedPlanet) {
       let nearestP: PlanetData | null = null;
       let nearestPDist = Infinity;
@@ -2081,10 +4239,11 @@ export class SpaceExplorerEngine {
         if (d < pRef.data.orbitRadius * 2.4 && !this.discoveredPlanetMap.has(pRef.data.id)) {
           pRef.data.discovered = true;
           this.discoveredPlanetMap.set(pRef.data.id, { ...pRef.data, discovered: true });
+          this.credits += 35;
           soundEngine.playDiscovery();
           this.saveProgress();
           this.showToast(
-            `Discovered ${pRef.data.name}!`,
+            `Discovered ${pRef.data.name}! (+35 CR)`,
             `${BIOME_CONFIG[pRef.data.biome].label} · Rare: ${MATERIALS[pRef.data.rareResource].shortName}`,
             'rare'
           );
@@ -2222,6 +4381,39 @@ export class SpaceExplorerEngine {
           'cave'
         );
       }
+      for (const animal of this.activeSurface.animals) {
+        if (animal.hp <= 0) continue;
+        const d = camPos.distanceTo(animal.group.position);
+        if (animal.tamed && d < 90) {
+          project(animal.id, 'Tamed Wolf', 'Companion', animal.group.position, '#22d3ee', 'animal');
+        } else if (scannerOn && d < 85) {
+          project(
+            animal.id,
+            animal.name,
+            animal.kind === 'wolf' ? 'Tameable (Food)' : animal.hostile ? 'Hostile' : 'Wildlife',
+            animal.group.position,
+            animal.hostile ? '#ef4444' : '#fbbf24',
+            'animal'
+          );
+        }
+      }
+      if (scannerOn) {
+        for (const bush of this.activeSurface.forageBushes) {
+          if (!bush.harvested && camPos.distanceTo(bush.group.position) < 85) {
+            project(bush.id, 'Starberry Bush', '+2 Food', bush.group.position, '#fb7185', 'food');
+          }
+        }
+      }
+      if (this.activeSurface.fish.length > 0 && (scannerOn || this.activeTool === 'fishing_rod')) {
+        let shownFish = 0;
+        for (const fish of this.activeSurface.fish) {
+          if (fish.caught) continue;
+          if (camPos.distanceTo(fish.group.position) < 62 && shownFish < 5) {
+            shownFish++;
+            project(fish.id, fish.species, 'Water Lagoon', fish.group.position, '#22d3ee', 'fish');
+          }
+        }
+      }
       for (const node of this.activeSurface.mineables) {
         if (!node.mesh.visible || node.hp <= 0) continue;
         if (node.isDiscovery && !node.discovered) {
@@ -2280,6 +4472,9 @@ export class SpaceExplorerEngine {
       maxOxygen: this.getMaxOxygen(),
       jetpackFuel: this.jetpackFuel,
       maxJetpackFuel: this.getMaxJetpackFuel(),
+      hunger: this.hunger,
+      maxHunger: this.maxHunger,
+      food: this.food,
       suitHealth: this.suitHealth,
       maxSuitHealth: this.maxSuitHealth,
       shipHull: this.shipHull,
@@ -2301,6 +4496,7 @@ export class SpaceExplorerEngine {
       suitInventory: { ...this.suitInventory },
       shipStorage: { ...this.shipStorage },
       equipment: { ...this.equipment },
+      tamedWolvesCount: this.tamedWolvesCount,
       discoveredPlanets: Array.from(this.discoveredPlanetMap.keys()),
       allPlanets: Array.from(mergedMap.values()),
       stations: [...this.stations],
@@ -2311,7 +4507,37 @@ export class SpaceExplorerEngine {
       toast: this.currentToast,
       crosshairTarget: this.crosshairTarget,
       hazardWarning: this.hazardWarning,
+      autopilotActive: this.autopilotActive,
+      autopilotMode: this.autopilotMode,
+      autopilotTargetName: this.autopilotTargetName,
+      autopilotTargetDistance:
+        this.autopilotActive && this.autopilotMode === 'planet'
+          ? Math.max(
+              0,
+              Math.round(this.shipPos.distanceTo(this.autopilotTargetPos) - this.autopilotStopDist)
+            )
+          : 0,
+      lunaInRange: this.isLunaInRange(),
+      lunaRangeLimit: this.LUNA_PROXIMITY_RANGE,
+      tutorialStep: this.tutorialStep,
+      tutorialDismissed: this.tutorialDismissed,
+      credits: this.credits,
+      fishCount: this.fishCount,
+      fishingState: this.fishingState,
+      hasWaterNearby: Boolean(this.activeSurface && this.activeSurface.waterLevel !== null),
     });
+
+    if (this.started) {
+      soundEngine.setMusicContext(
+        this.mode === 'interior'
+          ? 'interior'
+          : this.mode === 'planet' && this.isUnderground
+          ? 'underground'
+          : this.mode === 'planet'
+          ? 'planet'
+          : 'space'
+      );
+    }
   }
 
   private afterDraw(cb: () => void) {
@@ -2341,10 +4567,16 @@ export class SpaceExplorerEngine {
       if (this.started && !this.paused && this.activeModal === 'none') {
         if (this.mode === 'pilot') this.updatePilotPhysics(dt);
         else if (this.mode === 'interior') this.updateInteriorPhysics(dt);
-        else if (this.mode === 'eva') this.updateEvaPhysics(dt);
-        else if (this.mode === 'planet') this.updatePlanetPhysics(dt);
+        else if (this.mode === 'eva') {
+          if (this.autopilotActive && !this.landedPlanet) {
+            this.updateAutopilot(dt);
+          }
+          this.updateEvaPhysics(dt);
+        } else if (this.mode === 'planet') this.updatePlanetPhysics(dt);
 
         this.updateToolsAndTargeting(dt);
+        this.updateMeteors(dt);
+        this.updateHunger(dt);
       } else {
         if (!this.started) {
           this.simTime += dt;
@@ -2397,6 +4629,7 @@ export class SpaceExplorerEngine {
 
   public dispose() {
     this.disposed = true;
+    soundEngine.stopBackgroundMusic();
     cancelAnimationFrame(this.frameId);
     clearTimeout(this.frameId);
 

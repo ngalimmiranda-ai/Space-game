@@ -1,4 +1,4 @@
-import { CraftRecipe, EquipmentState, MaterialCounts, MaterialId, MaterialMeta, PlanetBiome } from './types';
+import { CraftRecipe, EquipmentState, MaterialCounts, MaterialId, MaterialMeta, PlanetBiome, ShopItem } from './types';
 
 export const MATERIAL_ORDER: MaterialId[] = [
   'iron',
@@ -153,6 +153,24 @@ export const CRAFT_RECIPES: CraftRecipe[] = [
     baseCosts: { titanium: 4, space_energy: 2, rare_metal: 2 },
     tierMultiplier: 2,
   },
+  {
+    id: 'ship_size',
+    name: 'Ship Hull Expansion',
+    category: 'Ship Upgrade',
+    description: 'Enlarges your spaceship exterior & walkable interior cabin, adds +60 Max Hull per tier, and creates cabin space for pet wolves.',
+    maxTier: 3,
+    baseCosts: { iron: 4, copper: 2, titanium: 2 },
+    tierMultiplier: 2,
+  },
+  {
+    id: 'luna_relay',
+    name: 'Luna Comms Relay',
+    category: 'Suit Upgrade',
+    description: 'Subspace suit transceiver that lets you talk to Luna from anywhere in deep space or underground.',
+    maxTier: 1,
+    baseCosts: { copper: 3, crystal: 2, titanium: 1 },
+    tierMultiplier: 1,
+  },
 ];
 
 export const BIOME_CONFIG: Record<
@@ -283,6 +301,9 @@ export function createStarterEquipment(): EquipmentState {
     repair_tool: 0,
     scanner: 0,
     ship_engine: 0,
+    ship_size: 0,
+    luna_relay: 0,
+    fishing_rod: 0,
   };
 }
 
@@ -297,3 +318,103 @@ export function getRecipeCost(recipe: CraftRecipe, nextTier: number): Partial<Ma
   });
   return result;
 }
+
+export interface TutorialStepMeta {
+  title: string;
+  description: string;
+  hint: string;
+}
+
+export const TUTORIAL_STEPS: TutorialStepMeta[] = [
+  {
+    title: 'Fly & Space Drift',
+    description: 'Steer with Mouse + W/A/S/D, or click Drift Space to cruise endlessly—your ship automatically curves around planets.',
+    hint: 'Fly forward with W or enable Drift Space',
+  },
+  {
+    title: 'Shoot Incoming Meteors',
+    description: 'Glowing meteors streak through space and can damage your hull. Aim your center reticle at a meteor and Left-Click to blast it for ores!',
+    hint: 'Aim at space or a meteor and Left-Click to fire cannons',
+  },
+  {
+    title: 'Ship Interior & Expansion',
+    description: 'Press F to walk inside your ship. Visit the Crafting Table [C] to craft tools, the Luna Relay, or Ship Hull Expansion to grow your entire ship.',
+    hint: 'Press F to walk inside your ship cabin',
+  },
+  {
+    title: 'Suit Refill & Hunger',
+    description: 'Click Refill Suit inside the cabin to replenish O2 and Jetpack Fuel. Keep an eye on Hunger and press H (or Eat Food) anytime.',
+    hint: 'Click Refill Suit or press H to eat a ration',
+  },
+  {
+    title: 'Land on a Planet',
+    description: 'Approach any planet (or ask Luna for Planet Autopilot) and press L to land. Planets have breathable air and never consume your oxygen.',
+    hint: 'Press L while near a planet to land',
+  },
+  {
+    title: 'Tame Wolves & Mine Underground',
+    description: 'Harvest Starberry Bushes [E] for Food, feed Wild Wolves [E] to tame loyal guardians against Bears, and follow the Mine beacon underground for rare ores!',
+    hint: 'Explore the surface, forage food, or enter the Mine cave',
+  },
+];
+
+export interface FishSpeciesMeta {
+  species: string;
+  color: number;
+  accentColor: number;
+  foodValue: number;
+  creditValue: number;
+  rareBonus?: MaterialId;
+}
+
+export const FISH_SPECIES: FishSpeciesMeta[] = [
+  { species: 'Coral Reef Trout', color: 0xf97316, accentColor: 0xfef08a, foodValue: 2, creditValue: 35 },
+  { species: 'Skyfin Bass', color: 0x0ea5e9, accentColor: 0xbae6fd, foodValue: 2, creditValue: 40 },
+  { species: 'Golden Lagoon Koi', color: 0xfacc15, accentColor: 0xfef9c3, foodValue: 3, creditValue: 55, rareBonus: 'crystal' },
+  { species: 'Bioluminescent Tetra', color: 0x2dd4bf, accentColor: 0xa855f7, foodValue: 2, creditValue: 45, rareBonus: 'space_energy' },
+  { species: 'Emerald Island Salmon', color: 0x10b981, accentColor: 0xfda4af, foodValue: 3, creditValue: 50 },
+];
+
+export const SHOP_ITEMS: ShopItem[] = [
+  {
+    id: 'fishing_rod',
+    name: 'Deepwater Fishing Rod',
+    category: 'Fishing Gear',
+    description: 'Equip with [6] on island worlds with water to cast a bobber and reel in fish for Food and Credits.',
+    price: 100,
+  },
+  {
+    id: 'pro_fishing_rod',
+    name: 'Quantum Angler Rod (Tier 2)',
+    category: 'Fishing Gear',
+    description: 'Upgrades your Fishing Rod with faster fish bites, longer cast reach, and higher rare crystal catch odds.',
+    price: 220,
+  },
+  {
+    id: 'food_pack',
+    name: 'Explorer Ration Pack (+3 Food)',
+    category: 'Supplies',
+    description: 'Restocks 3 Food rations for restoring hunger [H] or taming Wild Wolves [E].',
+    price: 30,
+  },
+  {
+    id: 'hull_patch',
+    name: 'Nanite Hull Repair (+45 Hull)',
+    category: 'Ship Service',
+    description: 'Instantly repairs 45 Hull integrity on your spaceship.',
+    price: 60,
+  },
+];
+
+export const FISH_SELL_PRICE = 45;
+
+export const MATERIAL_SELL_PRICES: Record<MaterialId, number> = {
+  iron: 8,
+  copper: 10,
+  titanium: 16,
+  crystal: 24,
+  alien_mineral: 30,
+  space_energy: 32,
+  rare_metal: 40,
+};
+

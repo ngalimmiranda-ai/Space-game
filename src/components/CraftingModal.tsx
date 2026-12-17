@@ -24,7 +24,7 @@ export const CraftingModal: React.FC<CraftingModalProps> = ({ hud, onCraft, onCl
         className="w-full max-w-4xl max-h-[88vh] flex flex-col rounded-xl border border-slate-700/70 text-slate-100 shadow-2xl overflow-hidden"
         style={{ backgroundColor: 'rgba(11, 16, 29, 0.96)' }}
       >
-        <div className="flex items-center justify-between px-6 py-4 border-b border-slate-800">
+        <div className="shrink-0 flex items-center justify-between px-6 py-4 border-b border-slate-800">
           <div className="flex items-center gap-3">
             <Hammer className="w-5 h-5 text-sky-400" />
             <div>
@@ -48,7 +48,7 @@ export const CraftingModal: React.FC<CraftingModalProps> = ({ hud, onCraft, onCl
         </div>
 
         {/* Available Resource Strip */}
-        <div className="px-6 py-3 border-b border-slate-800/80 bg-slate-900/60 flex flex-wrap items-center gap-5 text-xs">
+        <div className="shrink-0 px-6 py-3 border-b border-slate-800/80 bg-slate-900/60 flex flex-wrap items-center gap-5 text-xs">
           <span className="text-slate-400 font-medium">Available Materials:</span>
           {MATERIAL_ORDER.map((mat) => {
             const meta = MATERIALS[mat];
@@ -67,7 +67,7 @@ export const CraftingModal: React.FC<CraftingModalProps> = ({ hud, onCraft, onCl
         </div>
 
         {/* Recipes Grid */}
-        <div className="p-6 overflow-y-auto grid grid-cols-1 md:grid-cols-2 gap-4">
+        <div className="min-h-0 flex-1 p-6 overflow-y-auto overscroll-contain grid grid-cols-1 md:grid-cols-2 gap-4">
           {CRAFT_RECIPES.map((recipe) => {
             const currentTier = hud.equipment[recipe.id];
             const maxed = currentTier >= recipe.maxTier;

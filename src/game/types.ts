@@ -14,7 +14,8 @@ export type ToolId =
   | 'mining_laser'
   | 'grappling_hook'
   | 'repair_tool'
-  | 'scanner';
+  | 'scanner'
+  | 'fishing_rod';
 
 export type CraftableId =
   | 'grappling_hook'
@@ -24,11 +25,17 @@ export type CraftableId =
   | 'oxygen_tank'
   | 'repair_tool'
   | 'scanner'
-  | 'ship_engine';
+  | 'ship_engine'
+  | 'ship_size'
+  | 'luna_relay';
+
+export type AutopilotMode = 'off' | 'space_drift' | 'planet';
 
 export type PlayerMode = 'pilot' | 'interior' | 'eva' | 'planet';
 
 export type CameraMode = 'first' | 'third';
+
+export type AnimalKind = 'wolf' | 'bear' | 'deer' | 'boar';
 
 export type MaterialCounts = Record<MaterialId, number>;
 
@@ -62,6 +69,9 @@ export interface EquipmentState {
   repair_tool: number;
   scanner: number;
   ship_engine: number;
+  ship_size: number;
+  luna_relay: number;
+  fishing_rod: number;
 }
 
 export interface PlanetData {
@@ -112,7 +122,7 @@ export interface ProjectedMarker {
   y: number;
   distance: number;
   color: string;
-  kind: 'ship' | 'planet' | 'station' | 'resource' | 'discovery' | 'cave';
+  kind: 'ship' | 'planet' | 'station' | 'resource' | 'discovery' | 'cave' | 'animal' | 'food' | 'fish';
   inFront: boolean;
 }
 
@@ -142,6 +152,9 @@ export interface GameHudState {
   maxOxygen: number;
   jetpackFuel: number;
   maxJetpackFuel: number;
+  hunger: number;
+  maxHunger: number;
+  food: number;
   suitHealth: number;
   maxSuitHealth: number;
   shipHull: number;
@@ -163,14 +176,45 @@ export interface GameHudState {
   suitInventory: MaterialCounts;
   shipStorage: MaterialCounts;
   equipment: EquipmentState;
+  tamedWolvesCount: number;
   discoveredPlanets: string[];
   allPlanets: PlanetData[];
   stations: StationData[];
   projectedMarkers: ProjectedMarker[];
   scannerPulseCooldown: number;
   scannerActiveUntil: number;
-  activeModal: 'none' | 'crafting' | 'inventory' | 'starmap' | 'controls';
+  activeModal: 'none' | 'crafting' | 'inventory' | 'starmap' | 'controls' | 'shop';
   toast: ToastNotice | null;
   crosshairTarget: string | null;
   hazardWarning: string | null;
+  autopilotActive: boolean;
+  autopilotMode: AutopilotMode;
+  autopilotTargetName: string | null;
+  autopilotTargetDistance: number;
+  lunaInRange: boolean;
+  lunaRangeLimit: number;
+  tutorialStep: number;
+  tutorialDismissed: boolean;
+  credits: number;
+  fishCount: number;
+  fishingState: 'idle' | 'waiting' | 'biting';
+  hasWaterNearby: boolean;
 }
+
+export interface ShopItem {
+  id: 'fishing_rod' | 'pro_fishing_rod' | 'food_pack' | 'hull_patch';
+  name: string;
+  category: 'Fishing Gear' | 'Supplies' | 'Ship Service';
+  description: string;
+  price: number;
+}
+
+export type LunaConnectionState = 'idle' | 'connecting' | 'listening' | 'speaking' | 'error';
+
+export interface LunaStatus {
+  state: LunaConnectionState;
+  transcript: string;
+  lastReply: string;
+  error: string | null;
+}
+

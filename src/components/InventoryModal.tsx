@@ -21,7 +21,7 @@ export const InventoryModal: React.FC<InventoryModalProps> = ({ hud, onTransfer,
         className="w-full max-w-4xl max-h-[88vh] flex flex-col rounded-xl border border-slate-700/70 text-slate-100 shadow-2xl overflow-hidden"
         style={{ backgroundColor: 'rgba(11, 16, 29, 0.96)' }}
       >
-        <div className="flex items-center justify-between px-6 py-4 border-b border-slate-800">
+        <div className="shrink-0 flex items-center justify-between px-6 py-4 border-b border-slate-800">
           <div className="flex items-center gap-3">
             <Package className="w-5 h-5 text-amber-400" />
             <div>
@@ -44,7 +44,7 @@ export const InventoryModal: React.FC<InventoryModalProps> = ({ hud, onTransfer,
           </button>
         </div>
 
-        <div className="p-6 overflow-y-auto space-y-6">
+        <div className="min-h-0 flex-1 p-6 overflow-y-auto overscroll-contain space-y-6">
           {/* Materials Table */}
           <div>
             <div className="grid grid-cols-12 gap-3 px-3 pb-2 text-xs font-medium text-slate-400 border-b border-slate-800">
